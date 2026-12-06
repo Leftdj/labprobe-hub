@@ -15,6 +15,7 @@ from hub_realtime_ws import install_hub_realtime_ws
 from labrelay_sync_patch import install_labrelay_sync_patch
 from lab_ddns import install_lab_ddns
 from portmap_persistence_patch import install_portmap_persistence_patch
+from router_agent_selfheal import install_router_agent_selfheal
 from router_be72_auth_patch import install_router_be72_auth_patch
 from router_be72_sid_wire_patch import install_router_be72_sid_wire_patch
 from router_build024_fix import install_router_build024_fix
@@ -29,6 +30,7 @@ from router.firewall_automation import install_firewall_automation
 from router_http_developer_transport_patch import install_router_http_developer_transport_patch
 from router_lite_realtime_patch import install_router_lite_realtime_patch
 from router_native_features_patch import install_router_native_features_patch
+from router_native_realtime import install_router_native_realtime
 from router_realtime_stability_patch import (
     install_router_realtime_stability_patch,
     install_router_status_localization,
@@ -42,8 +44,8 @@ from router.ipv6 import create_ipv6_blueprint
 from stun_service import install_stun_service
 from wireguard_service import install_wireguard_service
 
-PREVIOUS_HUB_VERSION = "0.9.35"
-HUB_VERSION = "0.10.12"
+PREVIOUS_HUB_VERSION = "0.10.12"
+HUB_VERSION = "0.10.13"
 hub.APP_VERSION = HUB_VERSION
 install_router_http_developer_transport_patch()
 install_router_developer_flow_patch()
@@ -78,6 +80,8 @@ router_sync = install_router_rpc_compat(hub)
 install_router_status_localization(hub, router_sync)
 router_lite_realtime = install_router_lite_realtime_patch(hub, router_sync)
 install_hub_realtime_ws(hub, router_lite_realtime)
+# 必须在 lite realtime / WSS 发布器之后安装：本补丁用 500ms 直采视图替换它们。
+install_router_native_realtime(hub)
 install_router_config_sync_patch(hub, hub.ROUTER_TASK_MANAGER.client)
 install_firewall_automation(hub, hub.ROUTER_TASK_MANAGER.client)
 install_stun_service(hub, hub.ROUTER_TASK_MANAGER.client)
@@ -92,6 +96,7 @@ install_followup_stability_patch(hub, router_lite_realtime)
 install_final_stability_patch(hub)
 install_labrelay_sync_patch(hub)
 install_hub0934_fixes(hub)
+install_router_agent_selfheal(hub)
 
 if __name__ == "__main__":
     raise SystemExit(hub.command_line())

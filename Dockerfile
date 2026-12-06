@@ -44,9 +44,11 @@ COPY router_rpc_v099.py /app/router_rpc_v099.py
 COPY router_rpc_v010.py /app/router_rpc_v010.py
 COPY router_developer_flow_patch.py /app/router_developer_flow_patch.py
 COPY router_http_developer_transport_patch.py /app/router_http_developer_transport_patch.py
+COPY router_agent_selfheal.py /app/router_agent_selfheal.py
 COPY router_be72_auth_patch.py /app/router_be72_auth_patch.py
 COPY router_be72_sid_wire_patch.py /app/router_be72_sid_wire_patch.py
 COPY router_native_features_patch.py /app/router_native_features_patch.py
+COPY router_native_realtime.py /app/router_native_realtime.py
 COPY router_ws_patch.py /app/router_ws_patch.py
 COPY router_fast_watchdog_patch.py /app/router_fast_watchdog_patch.py
 COPY router_build024_fix.py /app/router_build024_fix.py

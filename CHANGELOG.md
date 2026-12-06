@@ -1,5 +1,27 @@
 # LabProbe 变更记录
 
+## 0.10.13
+
+- 新增 `router_native_realtime.py`：Hub 按路由器自身节奏（500ms）直采官方 RPC，
+  覆盖 `/api/router/realtime`、`/api/devices/realtime`、`/api/router/port-flow`、
+  `/api/router/dashboard`，并经既有 WSS 发布器推送。
+  - 数据源为 `devSta.get -m overview`（总速率/连接数/CPU/温度）、
+    `devSta.get -m flow {"func":"interface_info"}`（WAN/WAN1 物理计数器）、
+    `devSta.get -m user_list {"dataType":"timely"}`（终端累计字节差值）。
+  - 帧内 `uploadBps/downloadBps` 统一为 **bit/s**；dashboard 的
+    `telemetry.wan.uploadBps/downloadBps` 保持 **bytes/s**，与 APP 的显示口径一致。
+  - 终端计数器不推进时**不估算、不清零**，沿用既有通道实测值并标记 `rateSource`。
+  - 必须在 `install_router_lite_realtime_patch` 与 `install_hub_realtime_ws` 之后安装。
+- 新增 `router_agent_selfheal.py`：路由器采集 Agent（labrelay）丢失后的自愈守护。
+  - **默认关闭**，需显式设置 `ROUTER_AGENT_SELFHEAL=on`；自动 SSH 登录路由器属于
+    敏感操作，不应对所有部署默认启用。
+  - 凭据（`ROUTER_SSH_HOST` / `ROUTER_SSH_PASSWORD` / `ROUTER_AGENT_HUB_URL`）
+    只能由部署方提供，本模块不含任何默认凭据；缺失时降级为只记录日志，不执行修复。
+  - 心跳缺失但文件仍在 → 重启服务；文件缺失 → 用官方 `install.sh` 重装（带 1 小时冷却）。
+  - 无法确定路由器名时拒绝重装（避免 Agent 以错误名字注册、APP 按名取指令仍匹配不上）。
+  - 新增只读接口 `GET /api/router/agent/selfheal/status`，返回是否启用、缺失原因、
+    心跳年龄与最近一次修复结果。
+
 ## 0.10.12 / LabRelay 0.2.28
 
 - WireGuard 服务端支持 `POST` 别名方法与 `enabled: false/true` 开关控制；
