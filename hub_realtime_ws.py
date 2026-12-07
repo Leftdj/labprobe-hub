@@ -22,6 +22,7 @@ from flask_sock import Sock
 
 CLIENT_QUEUE_SIZE = 8
 KEEPALIVE_SECONDS = 3.0
+DEVICE_SNAPSHOT_WIRE_INTERVAL_SECONDS = 15.0
 PROTOCOL_NAME = "labprobe-realtime-v3"
 
 
@@ -34,15 +35,18 @@ class _RealtimeClient:
 class HubRealtimeWebSocketService:
     """Fan out compact router/device/config/task/presence messages to APP clients."""
 
-    def __init__(self, hub: Any, realtime_service: Any):
+    def __init__(self, hub: Any, realtime_service: Any, demand_service: Any):
         self.hub = hub
         self.realtime_service = realtime_service
+        self.demand_service = demand_service
         self.logger = hub.LOGGER
         self._clients_lock = threading.RLock()
         self._clients: Dict[str, _RealtimeClient] = {}
+        self._last_device_snapshot_wire_at = 0.0
         self._sock = Sock()
         self._sock.route("/api/realtime/ws")(self._connect)
         self._sock.init_app(hub.app)
+        self.realtime_service.subscribe(self._fan_out)
 
         @hub.app.before_request
         def _reject_unauthorized_realtime_ws():
@@ -73,14 +77,80 @@ class HubRealtimeWebSocketService:
         except queue.Full:
             return
 
-    def _publish(self, kind: str, payload: Dict[str, Any]) -> None:
-        if not isinstance(payload, dict) or not payload:
+    @staticmethod
+    def _wire_frame(frame: str) -> str:
+        """Keep frequent device frames small without changing Hub's full cache."""
+        if '"devices' not in frame:
+            return frame
+        try:
+            message = json.loads(frame)
+        except (TypeError, ValueError):
+            return frame
+        kind = message.get("type")
+        payload = message.get("data")
+        if kind not in {"devices", "devices_snapshot"} or not isinstance(payload, dict):
+            return frame
+        rows = payload.get("devices")
+        if not isinstance(rows, list):
+            return frame
+        if kind == "devices":
+            fields = ("mac", "uploadBps", "downloadBps", "connectionCount")
+            compact = {
+                key: payload[key]
+                for key in ("ok", "sampleEpochMs", "sampleAgeMs", "onlineDeviceCount", "delta", "stale", "source")
+                if key in payload
+            }
+            compact["devices"] = [
+                {key: row[key] for key in fields if key in row}
+                for row in rows if isinstance(row, dict)
+            ]
+            message["data"] = compact
+        else:
+            compact = dict(payload)
+            compact["devices"] = [
+                {key: value for key, value in row.items() if key not in {"raw", "ipv6Records"}}
+                for row in rows if isinstance(row, dict)
+            ]
+            message["data"] = compact
+        return json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+
+    def _fan_out(self, frame: str) -> None:
+        """Queue one Router Core frame for every connected App socket."""
+        if not isinstance(frame, str) or not frame:
             return
-        frame = self._frame(kind, dict(payload))
+        if '"devices_snapshot"' in frame:
+            try:
+                message = json.loads(frame)
+            except ValueError:
+                message = None
+            if isinstance(message, dict) and message.get("type") == "devices_snapshot":
+                payload = message.get("data")
+                if isinstance(payload, dict):
+                    runtime = self._wire_frame(self._frame("devices", payload))
+                    snapshot = self._wire_frame(frame)
+                    with self._clients_lock:
+                        clients = tuple(self._clients.values())
+                        now = time.monotonic()
+                        send_snapshot = bool(clients) and (
+                            now - self._last_device_snapshot_wire_at >= DEVICE_SNAPSHOT_WIRE_INTERVAL_SECONDS
+                        )
+                        if send_snapshot:
+                            self._last_device_snapshot_wire_at = now
+                    for client in clients:
+                        self._enqueue(client, runtime)
+                        if send_snapshot:
+                            self._enqueue(client, snapshot)
+                    return
+        frame = self._wire_frame(frame)
         with self._clients_lock:
             clients = tuple(self._clients.values())
         for client in clients:
             self._enqueue(client, frame)
+
+    def _publish(self, kind: str, payload: Dict[str, Any]) -> None:
+        if not isinstance(payload, dict) or not payload:
+            return
+        self.realtime_service.broadcast({"type": kind, "data": dict(payload)})
 
     def publish_router_realtime(self, payload: Dict[str, Any]) -> None:
         self._publish("router", payload)
@@ -101,12 +171,12 @@ class HubRealtimeWebSocketService:
         so LabRelay could remain inside its 55-second long poll. A new foreground
         socket is an explicit demand edge and must wake that poll immediately.
         """
-        condition = getattr(self.realtime_service, "_demand", None)
+        condition = getattr(self.demand_service, "_demand", None)
         if condition is None:
             return
         try:
             with condition:
-                self.realtime_service._demand_sequence += 1
+                self.demand_service._demand_sequence += 1
                 condition.notify_all()
         except Exception:
             self.logger.debug("unable to wake terminal realtime sampler", exc_info=True)
@@ -122,12 +192,12 @@ class HubRealtimeWebSocketService:
     def _renew_client_lease(self, client: _RealtimeClient) -> None:
         # A live APP WSS connection is the terminal realtime demand lease. The
         # router fast lane is independent and never waits for Agent demand.
-        self.realtime_service.set_wss_demand(client.client_id, True)
+        self.demand_service.set_wss_demand(client.client_id, True)
 
     def _unregister(self, client: _RealtimeClient) -> None:
         with self._clients_lock:
             self._clients.pop(client.client_id, None)
-        self.realtime_service.set_wss_demand(client.client_id, False)
+        self.demand_service.set_wss_demand(client.client_id, False)
 
     def _send(self, ws: Any, client: _RealtimeClient, frame: str) -> None:
         ws.send(frame)
@@ -139,7 +209,9 @@ class HubRealtimeWebSocketService:
             self._send(ws, client, self._frame("router", router))
         devices = self.realtime_service.devices_payload()
         if int(devices.get("sampleEpochMs") or 0) > 0:
-            self._send(ws, client, self._frame("devices", devices))
+            self._send(ws, client, self._wire_frame(self._frame("devices", devices)))
+            if devices.get("fullSnapshot") and devices.get("accepted"):
+                self._send(ws, client, self._wire_frame(self._frame("devices_snapshot", devices)))
 
         # Persistent configuration snapshots are Hub-owned state. Replaying them
         # makes a cold APP render settings immediately without opening each page.
@@ -216,11 +288,14 @@ class HubRealtimeWebSocketService:
             self._unregister(client)
 
 
-def install_hub_realtime_ws(hub: Any, realtime_service: Any) -> HubRealtimeWebSocketService:
+def install_hub_realtime_ws(
+    hub: Any,
+    realtime_service: Any,
+    demand_service: Any,
+) -> HubRealtimeWebSocketService:
     existing = getattr(hub, "HUB_REALTIME_WEBSOCKET", None)
     if existing is not None:
         return existing
-    service = HubRealtimeWebSocketService(hub, realtime_service)
-    realtime_service.set_app_realtime_publisher(service)
+    service = HubRealtimeWebSocketService(hub, realtime_service, demand_service)
     hub.HUB_REALTIME_WEBSOCKET = service
     return service

@@ -1,5 +1,29 @@
 # LabProbe 变更记录
 
+## 0.14.3
+
+本次为**基线归位**版本：仓库源码此前落后于线上镜像一个架构代际（仓库仍是
+Router Core 之前的 0.10.13，线上已运行 Router Core v1 的 0.14.2），导致从仓库
+构建的镜像无法启动。已按线上镜像的实际构建历史重建基线，使"仓库 → 镜像 → 运行"
+重新成为同一条链路。
+
+- **基线同步**：以线上镜像 `v0.14.2` 的 `/app` 源码替换仓库旧基线，补齐仓库
+  从未收录的 `router_core/`（19 个模块）、`assistant/`（10 个模块）、
+  `child_guard_service.py` / `official_child_guard.py` / `child_guard_schedule.py`、
+  `rdpi_signature_service.py`、`router_capabilities.py`、`multi_router_gateway.py`、
+  `speedtest_service.py`、`usage_aggregate.py`、`tcp_session_service.py`、
+  `portmap_firewall.py`、`stun_port_config_patch.py`、`shinya_compat.py`、
+  `http_response_compression.py`、`ipv6_neighbor_archive_patch.py`、
+  `tools/repair_device_history.py`、`scripts/docker_preflight.py`。
+  缺 `router_core` 时容器启动即 `ModuleNotFoundError`，儿童上网与 RDPI 图标匹配
+  也会一并失效。
+- **Dockerfile 改为整体复制**：`COPY *.py`、`COPY router|router_core|assistant`，
+  不再使用手写文件允许清单。历史故障正是清单漏掉 `child_guard_service.py`，
+  镜像带着缺陷出厂且构建仍显示成功。
+- **构建期自检**：`scripts/docker_preflight.py` 解析 `hub_entry.py` 与 `hub.py`
+  的真实 import，缺模块直接让构建失败。
+- **CI 同步**：编译步骤改为 `compileall`，版本断言更新至 0.14.3，新增 preflight。
+
 ## 0.10.13
 
 - 新增 `router_native_realtime.py`：Hub 按路由器自身节奏（500ms）直采官方 RPC，

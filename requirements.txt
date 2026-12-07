@@ -6,6 +6,5 @@ dnspython==2.6.1
 paho-mqtt==2.1.0
 pycryptodome==3.20.0
 websocket-client==1.8.0
-# 路由器 SSH 通道（Wi-Fi 配置读取、分口流量采集、Agent 自愈）依赖。
-# 构建期安装，避免容器启动时联网 pip install 失败导致功能缺失。
-paramiko==3.4.0
+paramiko>=3.4.0
+cryptography>=42.0.0

@@ -34,15 +34,10 @@ jobs:
         run: pip install --disable-pip-version-check -r requirements.txt pytest
 
       - name: Compile Hub sources
-        run: |
-          python -m py_compile \
-            hub.py hub_entry.py hub_realtime_ws.py hub0934_fixes.py hub0935_sync_fix.py \
-            final_stability_patch.py followup_stability_patch.py \
-            device_history_patch.py portmap_persistence_patch.py agent_presence_patch.py \
-            router_task_manager_patch.py router_config_sync_patch.py stun_service.py \
-            wireguard_service.py \
-            router_device_live_sync_patch.py router_lite_realtime_patch.py \
-            labrelay_sync_patch.py router/firewall_automation.py
+        run: python -m compileall -q hub.py hub_entry.py router router_core assistant
+
+      - name: Preflight module resolution
+        run: python scripts/docker_preflight.py .
 
       - name: Run Hub tests
         run: python -m pytest -q
@@ -50,7 +45,7 @@ jobs:
       - name: Verify release versions
         run: |
           set -e
-          grep -q 'HUB_VERSION = "0.10.13"' hub_entry.py
+          grep -q 'HUB_VERSION = "0.14.3"' hub_entry.py
           grep -q 'install_router_native_realtime(hub)' hub_entry.py
           grep -q 'install_router_agent_selfheal(hub)' hub_entry.py
           grep -q 'install_hub0934_fixes(hub)' hub_entry.py
@@ -62,7 +57,7 @@ jobs:
           ! grep -q 'target=self._keepalive_loop' hub0935_sync_fix.py
           grep -q 'canonical_watched_devices' hub0934_fixes.py
           grep -q '_normalize_portmap_payload' hub0934_fixes.py
-          grep -q 'install_router_task_manager_patch(hub)' hub_entry.py
+          grep -q 'RouterTaskManager(hub, router_driver' hub_entry.py
           grep -q 'install_router_device_live_sync_patch' hub_entry.py
           grep -q '"devices_snapshot"' router_device_live_sync_patch.py
           grep -q '/api/realtime/ws' hub_realtime_ws.py
@@ -78,8 +73,8 @@ jobs:
 
       - name: Build Hub Docker image
         run: |
-          docker build --pull=false -t labprobe-hub:0.10.13 .
-          docker run --rm --entrypoint python labprobe-hub:0.10.13 -c \
-            'import hub_entry, hub0934_fixes, hub0935_sync_fix, labrelay_sync_patch; print("Hub 0.10.13 imports OK")'
+          docker build --pull=false -t labprobe-hub:0.14.3 .
+          docker run --rm --entrypoint python labprobe-hub:0.14.3 -c \
+            'import hub_entry, hub0934_fixes, hub0935_sync_fix, labrelay_sync_patch; print("Hub 0.14.3 imports OK")'
 
 

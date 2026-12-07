@@ -537,21 +537,22 @@ try:
     import shutil as _sh4
     _src4 = _pl4.Path('/patches/router_agent_selfheal.py')
     _dst4 = _pl4.Path('/app/router_agent_selfheal.py')
-    if _src4.exists():
-        _sh4.copy2(_src4, _dst4)
+    if _src4.exists() or _dst4.exists():
         _entry4 = _pl4.Path('/app/hub_entry.py')
         _text4 = _entry4.read_text(encoding='utf-8')
-        if 'install_router_agent_selfheal' not in _text4:
+        if 'install_router_agent_selfheal' in _text4:
+            # 镜像已自带该模块（COPY *.py）并已接线，无需注入。
+            print('[agent-selfheal] bundled in image')
+        elif _src4.exists():
+            _sh4.copy2(_src4, _dst4)
             _line4 = ('from router_agent_selfheal import install_router_agent_selfheal\n'
                       'install_router_agent_selfheal(hub)\n')
             _anchor4 = 'hub.ROUTER_DRIVER = router_driver'
             _text4 = _text4.replace(_anchor4, _line4 + _anchor4, 1)
             _entry4.write_text(_text4, encoding='utf-8')
             print('[agent-selfheal] hub_entry patched')
-        else:
-            print('[agent-selfheal] hub_entry already patched')
     else:
-        print('[agent-selfheal] patch file missing')
+        print('[agent-selfheal] not bundled and no patch file')
 except Exception as _exc4:
     print('[agent-selfheal] patch failed:', _exc4)
 
@@ -561,18 +562,18 @@ try:
     import shutil as _sh5
     _src5 = _pl5.Path('/patches/router_native_realtime.py')
     _dst5 = _pl5.Path('/app/router_native_realtime.py')
-    if _src5.exists():
-        _sh5.copy2(_src5, _dst5)
+    if _src5.exists() or _dst5.exists():
         _entry5 = _pl5.Path('/app/hub_entry.py')
         _text5 = _entry5.read_text(encoding='utf-8')
-        if 'install_router_native_realtime' not in _text5:
+        if 'install_router_native_realtime' in _text5:
+            print('[native-rt] bundled in image')
+        elif _src5.exists():
+            _sh5.copy2(_src5, _dst5)
             _text5 += ('\nfrom router_native_realtime import install_router_native_realtime\n'
                        'install_router_native_realtime(hub)\n')
             _entry5.write_text(_text5, encoding='utf-8')
             print('[native-rt] hub_entry patched')
-        else:
-            print('[native-rt] hub_entry already patched')
     else:
-        print('[native-rt] patch file missing')
+        print('[native-rt] not bundled and no patch file')
 except Exception as _exc5:
     print('[native-rt] patch failed:', _exc5)

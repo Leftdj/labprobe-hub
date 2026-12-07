@@ -70,20 +70,42 @@ def _base_rate_map() -> Dict[str, tuple]:
     return result
 
 
+_WARN_AT: Dict[str, float] = {}
+_WARN_INTERVAL = 60.0
+
+
+def _warn(key: str, message: str, *args: Any) -> None:
+    """同类告警 60 秒最多打一次。
+
+    采集是 2 帧/秒。路由器不可达或未配置时若不限流，每秒 6 条 WARNING 会把
+    日志冲掉，真正的问题反而看不见。
+    """
+    if _LOG is None:
+        return
+    now = time.time()
+    if now - _WARN_AT.get(key, 0.0) < _WARN_INTERVAL:
+        return
+    _WARN_AT[key] = now
+    _LOG.warning(message, *args)
+
+
 def _rpc(client: Any, module: str, data: Dict[str, Any] | None = None) -> Dict[str, Any]:
     try:
         result = client.rpc("devSta.get", module, data) if data is not None else client.rpc("devSta.get", module)
+        _WARN_AT.pop("rpc:" + module, None)
         return result if isinstance(result, dict) else {}
     except Exception as exc:  # noqa: BLE001 - 单帧失败不能停掉采集线程
-        if _LOG is not None:
-            _LOG.warning("native realtime rpc %s failed: %s", module, exc)
+        _warn("rpc:" + module, "native realtime rpc %s failed: %s", module, exc)
         return {}
 
 
-def _poll_once(client: Any) -> None:
+def _poll_once(client: Any) -> bool:
     overview = _rpc(client, "overview")
     flow = _rpc(client, "flow", {"func": "interface_info"})
     users = _rpc(client, "user_list", {"devType": "all", "dataType": "timely"})
+    if not overview and not flow:
+        # 路由器未配置或不可达：本帧没有可用数据，交给调用方退避。
+        return False
 
     now_ms = int(time.time() * 1000)
     up_bps = _int(overview.get("up_rate"))
@@ -215,18 +237,26 @@ def _poll_once(client: Any) -> None:
             publisher.publish_router_realtime(frame)
             publisher.publish_devices_realtime(device_payload)
         except Exception as exc:  # noqa: BLE001
-            if _LOG is not None:
-                _LOG.warning("native realtime publish failed: %s", exc)
+            _warn("publish", "native realtime publish failed: %s", exc)
+    return True
 
 
 def _loop() -> None:
     client = getattr(_HUB, "ROUTER_RPC_CLIENT", None)
     if client is None:
         return
+    failures = 0
     while True:
         started = time.time()
-        _poll_once(client)
-        time.sleep(max(0.02, _INTERVAL - (time.time() - started)))
+        ok = _poll_once(client)
+        if ok:
+            failures = 0
+            wait = _INTERVAL
+        else:
+            # 连续失败时退避到最多 5 秒一次，避免空转刷屏；恢复后立刻回到 500ms。
+            failures = min(failures + 1, 4)
+            wait = min(5.0, _INTERVAL * (2 ** failures))
+        time.sleep(max(0.02, wait - (time.time() - started)))
 
 
 def _auth() -> bool:

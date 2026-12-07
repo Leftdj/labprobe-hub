@@ -1,3 +1,10 @@
+# LabProbe Hub — 生产镜像
+#
+# 构建方式对齐已上线镜像 v0.14.2 的实际构建历史（Router Core v1 架构）。
+# 模块通过通配符整体复制，不再使用手写允许清单：历史上正是手写清单漏掉
+# child_guard_service.py，导致镜像缺少文件、容器每次启动即崩。
+# 构建期由 scripts/docker_preflight.py 解析入口文件的真实 import，
+# 缺模块直接失败，而不是让镜像带着缺陷出厂。
 FROM python:3.12-slim-bookworm
 
 ARG TARGETARCH
@@ -16,103 +23,30 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates iproute2 \
+    && apt-get install -y --no-install-recommends curl ca-certificates iproute2 nginx \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt \
     && rm -rf /root/.cache/pip
 
-COPY hub.py /app/hub.py
-COPY hub_entry.py /app/hub_entry.py
-COPY stun_service.py /app/stun_service.py
-COPY wireguard_service.py /app/wireguard_service.py
-COPY hub_realtime_ws.py /app/hub_realtime_ws.py
-COPY hub0934_fixes.py /app/hub0934_fixes.py
-COPY hub0935_sync_fix.py /app/hub0935_sync_fix.py
-COPY followup_stability_patch.py /app/followup_stability_patch.py
-COPY final_stability_patch.py /app/final_stability_patch.py
-COPY labrelay_sync_patch.py /app/labrelay_sync_patch.py
-COPY lab_ddns.py /app/lab_ddns.py
-COPY lab_ddns_providers.py /app/lab_ddns_providers.py
-COPY agent/install.sh /app/agent/install.sh
-COPY agent_presence_patch.py /app/agent_presence_patch.py
-COPY device_history_patch.py /app/device_history_patch.py
-COPY portmap_persistence_patch.py /app/portmap_persistence_patch.py
-COPY router_rpc.py /app/router_rpc.py
-COPY router_rpc_v099.py /app/router_rpc_v099.py
-COPY router_rpc_v010.py /app/router_rpc_v010.py
-COPY router_developer_flow_patch.py /app/router_developer_flow_patch.py
-COPY router_http_developer_transport_patch.py /app/router_http_developer_transport_patch.py
-COPY router_agent_selfheal.py /app/router_agent_selfheal.py
-COPY router_be72_auth_patch.py /app/router_be72_auth_patch.py
-COPY router_be72_sid_wire_patch.py /app/router_be72_sid_wire_patch.py
-COPY router_native_features_patch.py /app/router_native_features_patch.py
-COPY router_native_realtime.py /app/router_native_realtime.py
-COPY router_ws_patch.py /app/router_ws_patch.py
-COPY router_fast_watchdog_patch.py /app/router_fast_watchdog_patch.py
-COPY router_build024_fix.py /app/router_build024_fix.py
-COPY router_compat.py /app/router_compat.py
-COPY router_realtime_stability_patch.py /app/router_realtime_stability_patch.py
-COPY router_relay_credentials_patch.py /app/router_relay_credentials_patch.py
-COPY router_lite_realtime_patch.py /app/router_lite_realtime_patch.py
-COPY router_device_live_sync_patch.py /app/router_device_live_sync_patch.py
-COPY router_slow_cache_patch.py /app/router_slow_cache_patch.py
-COPY router_control_scheduler_patch.py /app/router_control_scheduler_patch.py
-COPY router_control_actor_patch.py /app/router_control_actor_patch.py
-COPY router_task_manager_patch.py /app/router_task_manager_patch.py
-COPY router_config_sync_patch.py /app/router_config_sync_patch.py
+# 源码：根目录全部模块 + 三个包目录 + 运维脚本
+COPY *.py /app/
 COPY router /app/router
-COPY labprobe_storage.py /app/labprobe_storage.py
+COPY router_core /app/router_core
+COPY assistant /app/assistant
+COPY tools/repair_device_history.py /app/tools/repair_device_history.py
 COPY scripts/repair_storage.py /app/scripts/repair_storage.py
+COPY scripts/docker_preflight.py /app/scripts/docker_preflight.py
+COPY scripts/labprobe-install.sh /app/agent/install.sh
 
-RUN python -m py_compile \
-        /app/hub.py \
-        /app/hub_entry.py \
-        /app/stun_service.py \
-        /app/wireguard_service.py \
-        /app/hub_realtime_ws.py \
-        /app/hub0934_fixes.py \
-        /app/hub0935_sync_fix.py \
-        /app/followup_stability_patch.py \
-        /app/final_stability_patch.py \
-        /app/labrelay_sync_patch.py \
-        /app/lab_ddns.py \
-        /app/lab_ddns_providers.py \
-        /app/agent_presence_patch.py \
-        /app/device_history_patch.py \
-        /app/portmap_persistence_patch.py \
-        /app/router_rpc.py \
-        /app/router_rpc_v099.py \
-        /app/router_rpc_v010.py \
-        /app/router_developer_flow_patch.py \
-        /app/router_http_developer_transport_patch.py \
-        /app/router_be72_auth_patch.py \
-        /app/router_be72_sid_wire_patch.py \
-        /app/router_native_features_patch.py \
-        /app/router_ws_patch.py \
-        /app/router_fast_watchdog_patch.py \
-        /app/router_build024_fix.py \
-        /app/router_compat.py \
-        /app/router_realtime_stability_patch.py \
-        /app/router_relay_credentials_patch.py \
-        /app/router_lite_realtime_patch.py \
-        /app/router_device_live_sync_patch.py \
-        /app/router_slow_cache_patch.py \
-        /app/router_control_scheduler_patch.py \
-        /app/router_control_actor_patch.py \
-        /app/router_task_manager_patch.py \
-        /app/router_config_sync_patch.py \
-        /app/router/__init__.py \
-        /app/router/ipv6/__init__.py \
-        /app/router/ipv6/models.py \
-        /app/router/ipv6/mapper.py \
-        /app/router/ipv6/service.py \
-        /app/router/ipv6/api.py \
-        /app/labprobe_storage.py \
-    && python -c "import hub0934_fixes, hub0935_sync_fix, followup_stability_patch, final_stability_patch, labrelay_sync_patch, lab_ddns, lab_ddns_providers, agent_presence_patch, device_history_patch, portmap_persistence_patch, router_lite_realtime_patch, router_device_live_sync_patch, router_fast_watchdog_patch, router_build024_fix, router_slow_cache_patch, router_control_scheduler_patch, router_control_actor_patch, router_task_manager_patch, router_config_sync_patch, router.ipv6, hub_realtime_ws" \
+RUN python -m compileall -q /app \
+    && find /app -type d -name __pycache__ -prune -exec rm -rf {} + \
     && mkdir -p /app/data /app/config /app/backups /app/logs /app/scripts /app/update-repository/agent \
     && chmod 755 /app/scripts/repair_storage.py /app/agent/install.sh
+
+# 构建期自检：入口文件引用的模块必须全部存在（缺一即失败）
+RUN python /app/scripts/docker_preflight.py /app
 
 # 产品级启动补丁与功能模块：镜像自带一份，容器启动时由 CMD 注入。
 # 部署方若在 compose 中挂载宿主 /patches，则覆盖此副本（便于本地改动）。

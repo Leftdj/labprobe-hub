@@ -19,6 +19,7 @@ eweb_app.js 提取）：
 即 Wi-Fi 配置功能保存的同一份路由器管理密码）。
 """
 
+import os
 import re
 import time
 from pathlib import Path
@@ -59,9 +60,18 @@ def _rpc_client():
         raise RuntimeError(
             "Hub 未保存路由器管理密码（请在 App 的 Wi-Fi 设置里重新登录一次路由器）"
         )
-    host = cfg.get("address") or "http://192.168.111.1"
+    host = (
+        cfg.get("address")
+        or os.environ.get("ROUTER_EWEB_URL")
+        or os.environ.get("ROUTER_HOST")
+        or ""
+    ).strip()
+    if not host:
+        raise RuntimeError(
+            "Hub 未保存路由器管理地址（请在 App 的路由器设置里填写地址并登录一次）"
+        )
     if not str(host).startswith("http"):
-        host = "http://" + str(host)
+        host = "http://" + host
     mgr = ReyeeSessionManager(
         host=host,
         password=password,

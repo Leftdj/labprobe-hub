@@ -20,16 +20,42 @@ import websocket
 
 import router_compat
 import router_rpc_v010
+from router_capabilities import firmware_features
 
 
 WS_MESSAGE_TYPES = {"static", "slow", "fast", "recent_wan", "daily_wan", "ping"}
+FAST_START_GRACE_SECONDS = 8.0
+FAST_STALL_SECONDS = 8.0
+FAST_SOCKET_POLL_SECONDS = 1.0
+ROUTER_WS_KEEPALIVE_SECONDS = 5.0
+MAX_ROUTER_RETRY_SECONDS = 2.0
 _MISSING = object()
 
 _FAST_WAN_INT_FIELDS = {
-    "uploadBps": ("up", "uploadBps", "upload_bps", "uploadSpeed", "upSpeed", "txSpeed"),
-    "downloadBps": ("down", "downloadBps", "download_bps", "downloadSpeed", "downSpeed", "rxSpeed"),
-    "totalUploadBytes": ("total_up", "totalUploadBytes", "totalUpload", "txBytes"),
-    "totalDownloadBytes": ("total_down", "totalDownloadBytes", "totalDownload", "rxBytes"),
+    "uploadBps": (
+        "tx_rate_bps",
+        "tx_rate",
+        "upload_rate_bps",
+        "up",
+        "uploadBps",
+        "upload_bps",
+        "uploadSpeed",
+        "upSpeed",
+        "txSpeed",
+    ),
+    "downloadBps": (
+        "rx_rate_bps",
+        "rx_rate",
+        "download_rate_bps",
+        "down",
+        "downloadBps",
+        "download_bps",
+        "downloadSpeed",
+        "downSpeed",
+        "rxSpeed",
+    ),
+    "totalUploadBytes": ("tx_bytes", "total_up", "totalUploadBytes", "totalUpload", "txBytes"),
+    "totalDownloadBytes": ("rx_bytes", "total_down", "totalDownloadBytes", "totalDownload", "rxBytes"),
     "ipv4Connections": ("ipv4_connection_count", "ipv4Connections", "ipv4Conn", "v4Conn"),
     "ipv6Connections": ("ipv6_connection_count", "ipv6Connections", "ipv6Conn", "v6Conn"),
     "ipv4HalfConnections": ("ipv4_half_connection_count", "ipv4HalfConnections"),
@@ -47,6 +73,9 @@ _FAST_ROOT_NUMBER_FIELDS = {
     "cpuPercent": ("cpu_usage", "cpuUsage", "cpuutil", "cpuPercent"),
     "memoryPercent": ("memutil", "memoryPercent", "memory_usage"),
     "temperatureC": ("temp", "temperature", "temperatureC"),
+    "temperature2gC": ("temp_2g", "temperature2gC", "temperature_2g"),
+    "temperature5gC": ("temp_5g", "temperature5gC", "temperature_5g"),
+    "storagePercent": ("diskutil", "storagePercent", "disk_usage", "overlay_usage"),
 }
 
 
@@ -88,6 +117,13 @@ def _number(value: Any) -> Any:
         return float(str(value).strip().rstrip("%"))
     except (TypeError, ValueError):
         return _MISSING
+
+
+def _percent(value: Any) -> Any:
+    number = _number(value)
+    if number is _MISSING:
+        return _MISSING
+    return number * 100.0 if 0.0 < number <= 1.0 else number
 
 
 def _integer(value: Any) -> Any:
@@ -175,7 +211,7 @@ def normalize_fast_message(message: Dict[str, Any]) -> Dict[str, Any]:
     sample: Dict[str, Any] = {}
     for target, keys in _FAST_WAN_INT_FIELDS.items():
         value = aggregate.get(target) if target in aggregate else _lookup_recursive(aggregate, keys)
-        if value is _MISSING:
+        if value is _MISSING and target in {"ipv4Connections", "ipv6Connections", "ipv4HalfConnections", "ipv6HalfConnections", "cps"}:
             value = _lookup_recursive(root, keys)
         number = _integer(value)
         if number is not _MISSING:
@@ -186,7 +222,30 @@ def normalize_fast_message(message: Dict[str, Any]) -> Dict[str, Any]:
         if number is not _MISSING:
             sample[target] = number
     for target, keys in _FAST_ROOT_NUMBER_FIELDS.items():
-        number = _number(_lookup_recursive(root, keys))
+        raw = _lookup_recursive(root, keys)
+        number = _percent(raw) if target in {"cpuPercent", "memoryPercent", "storagePercent"} else _number(raw)
+        if number is not _MISSING:
+            sample[target] = number
+    return sample
+
+
+def normalize_slow_message(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract slow periodic metrics (storage, uptime, device count) from eWeb slow frame.
+
+    Slow frames must never emit uploadBps or downloadBps rates to prevent
+    cumulative historical byte counters from corrupting realtime traffic trends.
+    """
+    if not isinstance(message, dict):
+        return {}
+    root = _message_payload(message)
+    sample: Dict[str, Any] = {}
+    for target, keys in _FAST_ROOT_INT_FIELDS.items():
+        number = _integer(_lookup_recursive(root, keys))
+        if number is not _MISSING:
+            sample[target] = number
+    for target, keys in _FAST_ROOT_NUMBER_FIELDS.items():
+        raw = _lookup_recursive(root, keys)
+        number = _percent(raw) if target in {"cpuPercent", "memoryPercent", "storagePercent"} else _number(raw)
         if number is not _MISSING:
             sample[target] = number
     return sample
@@ -210,6 +269,7 @@ class RouterWebSocketMonitor:
         self._low_thread: Optional[threading.Thread] = None
         self._low_frequency_messages: queue.Queue = queue.Queue(maxsize=32)
         self._fast_handler: Optional[Callable[[Dict[str, Any], int], None]] = None
+        self._slow_handler: Optional[Callable[[Dict[str, Any], int], None]] = None
         self._messages: Dict[str, Dict[str, Any]] = {}
         self._message_at: Dict[str, float] = {}
         self._fast_sample: Dict[str, Any] = {}
@@ -225,15 +285,37 @@ class RouterWebSocketMonitor:
         self._authenticated = threading.Event()
 
     def start(self) -> None:
-        if self._thread is not None:
+        if not self._supports_eweb_wss() or self._thread is not None:
             return
         self._low_thread = threading.Thread(target=self._low_frequency_loop, name="router-eweb-ws-low", daemon=True)
         self._thread = threading.Thread(target=self._loop, name="router-eweb-ws", daemon=True)
         self._low_thread.start()
         self._thread.start()
 
+    def _supports_eweb_wss(self) -> bool:
+        config = _dict(getattr(self.client, "config", {}))
+        return bool(firmware_features(str(config.get("name") or ""), True)["routerEwebWss"])
+
     def stop(self) -> None:
         self._stop.set()
+
+    def restart(self) -> None:
+        """Reconnect after the Hub router configuration changes."""
+        self._stop.set()
+        for thread in (self._thread, self._low_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=8.0)
+        with self._lock:
+            self._connected = False
+            self._authenticated_once = False
+            self._authenticated_at = 0.0
+            self._url = ""
+            self._last_error = ""
+        self._authenticated.clear()
+        self._stop = threading.Event()
+        self._thread = None
+        self._low_thread = None
+        self.start()
 
     def set_fast_handler(self, handler: Callable[[Dict[str, Any], int], None]) -> None:
         with self._fast_handler_lock:
@@ -246,6 +328,19 @@ class RouterWebSocketMonitor:
                 handler(dict(sample), epoch_ms)
             except Exception:
                 self.logger.debug("router fast handler rejected replayed frame", exc_info=True)
+
+    def set_slow_handler(self, handler: Callable[[Dict[str, Any], int], None]) -> None:
+        with self._fast_handler_lock:
+            self._slow_handler = handler
+        with self._lock:
+            message = dict(self._messages.get("slow") or {})
+            epoch_ms = int(self._message_at.get("slow", 0.0) * 1000)
+        sample = normalize_fast_message(message)
+        if sample and epoch_ms:
+            try:
+                handler(sample, epoch_ms)
+            except Exception:
+                self.logger.debug("router slow handler rejected replayed frame", exc_info=True)
 
     def wait_authenticated(self, timeout: float = 0.0) -> bool:
         return self._authenticated.wait(timeout=max(0.0, float(timeout or 0.0)))
@@ -357,6 +452,17 @@ class RouterWebSocketMonitor:
                     except Exception:
                         self.logger.debug("router fast handler failed; keeping websocket receiver alive", exc_info=True)
             return
+        if message_type == "slow":
+            epoch_ms = int(time.time() * 1000)
+            sample = normalize_slow_message(message)
+            if sample:
+                with self._fast_handler_lock:
+                    handler = self._slow_handler
+                if handler is not None:
+                    try:
+                        handler(dict(sample), epoch_ms)
+                    except Exception:
+                        self.logger.debug("router slow handler failed; keeping websocket receiver alive", exc_info=True)
         try:
             self._low_frequency_messages.put_nowait(message)
         except queue.Full:
@@ -410,7 +516,7 @@ class RouterWebSocketMonitor:
         return 0
 
     def _keepalive_loop(self, ws: websocket.WebSocket, stop: threading.Event) -> None:
-        while not self._stop.wait(10.0) and not stop.is_set():
+        while not self._stop.is_set() and not stop.wait(ROUTER_WS_KEEPALIVE_SECONDS):
             try:
                 self._send(ws, "keepalive")
             except Exception:
@@ -434,7 +540,8 @@ class RouterWebSocketMonitor:
             http_no_proxy=[hostname] if hostname else None,
             enable_multithread=True,
         )
-        ws.settimeout(1.0)
+        ws.settimeout(FAST_SOCKET_POLL_SECONDS)
+        connected_at = time.time()
         self._set_connected(True, ws_url)
         keepalive_stop = threading.Event()
         keepalive_thread = threading.Thread(
@@ -449,8 +556,19 @@ class RouterWebSocketMonitor:
                 try:
                     raw = ws.recv()
                 except websocket.WebSocketTimeoutException:
+                    now = time.time()
+                    with self._lock:
+                        last_fast_at = self._last_fast_at
+                    stalled = (
+                        now - last_fast_at >= FAST_STALL_SECONDS
+                        if last_fast_at >= connected_at
+                        else now - connected_at >= FAST_START_GRACE_SECONDS
+                    )
+                    if stalled:
+                        self._set_connected(False, ws_url, "router fast stream stalled; reconnecting")
+                        return
                     continue
-                if raw is None:
+                if raw is None or raw == "":
                     raise RuntimeError("router websocket closed")
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
@@ -466,15 +584,19 @@ class RouterWebSocketMonitor:
                 ws.close()
             except Exception:
                 pass
+            keepalive_thread.join(timeout=1.0)
 
     def _loop(self) -> None:
         retry = 1.0
         last_logged_error = ""
         force_login = False
         while not self._stop.is_set():
+            if not self._supports_eweb_wss():
+                self._set_connected(False)
+                return
             try:
                 if not self._ensure_authenticated(force=force_login):
-                    self._stop.wait(2.0)
+                    self._stop.wait(1.0)
                     continue
                 force_login = False
             except Exception as exc:
@@ -482,11 +604,11 @@ class RouterWebSocketMonitor:
                 self._set_connected(False, "", message if message != last_logged_error else "")
                 last_logged_error = message
                 self._stop.wait(retry)
-                retry = min(30.0, retry * 2.0)
+                retry = min(MAX_ROUTER_RETRY_SECONDS, retry + 1.0)
                 continue
             ws_url, origin, cookie, verify_tls, hostname = self._connection_info()
             if not ws_url:
-                self._stop.wait(2.0)
+                self._stop.wait(1.0)
                 continue
             try:
                 self._run_connection(ws_url, origin, cookie, verify_tls, hostname)
@@ -506,13 +628,13 @@ class RouterWebSocketMonitor:
                 self._set_connected(False, ws_url, message if message != last_logged_error else "")
                 last_logged_error = message
                 self._stop.wait(1.0 if force_login else retry)
-                retry = 1.0 if force_login else min(30.0, retry * 2.0)
+                retry = 1.0 if force_login else min(MAX_ROUTER_RETRY_SECONDS, retry + 1.0)
             except Exception as exc:
                 message = f"{type(exc).__name__}: {exc}"
                 self._set_connected(False, ws_url, message if message != last_logged_error else "")
                 last_logged_error = message
                 self._stop.wait(retry)
-                retry = min(30.0, retry * 2.0)
+                retry = min(MAX_ROUTER_RETRY_SECONDS, retry + 1.0)
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:

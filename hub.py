@@ -1,6 +1,8 @@
 import os
+import copy
 import json
 import socket
+import struct
 import subprocess
 import ipaddress
 import re
@@ -13,8 +15,9 @@ import platform
 import sys
 from logging.handlers import TimedRotatingFileHandler
 from datetime import datetime, date
+from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 import requests
@@ -22,8 +25,19 @@ import dns.resolver
 import paho.mqtt.client as mqtt
 from flask import Flask, request, jsonify, g
 from labprobe_storage import SQLiteStore
+from child_guard_schedule import clean_pass_until
+from official_child_guard import OfficialGuardCoordinator, OfficialGuardError
+from child_guard_service import (
+    RouterCommandStore,
+    ChildGuardValidationError,
+    clean_plan as clean_child_guard_plan,
+    router_alias as child_guard_router_alias,
+    validate_plan_id as validate_child_guard_plan_id,
+    validate_uid as validate_child_guard_uid,
+)
 
-APP_VERSION = "0.10.13"
+BEIJING_TZ = ZoneInfo("Asia/Shanghai")
+APP_VERSION = "0.14.3"
 PORT = int(os.environ.get("PORT", "58443"))
 BASE_DIR = Path(os.environ.get("LABPROBE_BASE_DIR", ".")).resolve()
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", str(BASE_DIR / "config"))).resolve()
@@ -55,16 +69,41 @@ NOTES_DIR = DATA_DIR / "notes"
 NOTES_DIR.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__)
+from http_response_compression import install_json_compression
+install_json_compression(app)
 
 DATA_LOCK = threading.RLock()
 ROUTER_DASHBOARD_LOCK = threading.RLock()
 REFRESH_LOCK = threading.RLock()
+PORTMAP_MUTATION_LOCK = threading.RLock()
+
+# The request-wide lock exists for legacy load/modify/save handlers that do not
+# yet own a narrower service lock. Never hold it while a request streams or
+# waits for router/network I/O: one stalled operation would otherwise queue the
+# health check and every unrelated API behind it until the process is restarted.
+DATA_LOCK_REQUEST_TIMEOUT_SECONDS = 3.0
+DATA_LOCK_BYPASS_PREFIXES = (
+    "/api/ai/chat",
+    "/api/ai/notifications",
+    "/api/ai/notifications/stream",
+    "/api/agent/update/status",
+    "/api/stun",
+    "/api/router/stun",
+    "/api/wireguard",
+    "/api/router/wireguard",
+    "/api/tcp-session-test",
+    "/api/router/tcp-session-test",
+    "/api/router/child-guard",
+    "/api/router/rdpi",
+)
 REFRESH_RUNNING = False
 STATUS_REFRESH_TTL_SEC = int(os.environ.get("STATUS_REFRESH_TTL_SEC", "180"))
 STORE = SQLiteStore(DATA_DIR, BACKUPS_DIR, DB_PATH)
-UPDATE_REPOSITORY_ROOT = (os.environ.get("UPDATE_REPOSITORY_ROOT") or "").strip().rstrip("/") or "https://lab.net86.dynv6.net:27772"
-AGENT_MANIFEST_URL = f"{UPDATE_REPOSITORY_ROOT}/agent/latest.json"
-AGENT_INSTALLER_URL = f"{UPDATE_REPOSITORY_ROOT}/agent/install.sh"
+CHILD_GUARD_COMMANDS = RouterCommandStore(DATA_DIR)
+UPDATE_REPOSITORY_ROOT = (os.environ.get("UPDATE_REPOSITORY_ROOT") or "").strip().rstrip("/") or "https://github.com/OnlyChallgener/labprobe-hub/releases/latest/download"
+_AGENT_REPOSITORY_ASSET_PREFIX = "" if "/releases/" in UPDATE_REPOSITORY_ROOT else "/agent"
+AGENT_MANIFEST_URL = f"{UPDATE_REPOSITORY_ROOT}{_AGENT_REPOSITORY_ASSET_PREFIX}/latest.json"
+AGENT_INSTALLER_URL = f"{UPDATE_REPOSITORY_ROOT}{_AGENT_REPOSITORY_ASSET_PREFIX}/install.sh"
 AGENT_GITHUB_MANIFEST_URL = (
     os.environ.get("AGENT_GITHUB_MANIFEST_URL") or
     "https://github.com/OnlyChallgener/labprobe-hub/releases/latest/download/latest.json"
@@ -178,7 +217,7 @@ class MqttRevisionPublisher:
     def _timestamp() -> str:
         # This publisher starts while the module is still loading, so avoid
         # depending on helpers declared later in the file from callback threads.
-        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
     def __init__(self):
         self.enabled = bool(MQTT_PUBLIC_URL and MQTT_INTERNAL_HOST and MQTT_USERNAME and MQTT_PASSWORD)
@@ -361,20 +400,40 @@ MQTT_PUBLISHER = MqttRevisionPublisher()
 MQTT_PUBLISHER.start()
 
 
+def request_uses_data_lock(path: str) -> bool:
+    """Return whether a request needs the legacy request-wide data lock."""
+    normalized = str(path or "")
+    if (
+        normalized == "/health"
+        or normalized.startswith("/api/router/dashboard")
+        or normalized.startswith("/api/router/realtime")
+        or normalized.startswith("/api/devices/realtime")
+        or normalized == "/api/realtime"
+        or normalized.startswith("/api/realtime/ws")
+    ):
+        return False
+    return not any(
+        normalized == prefix or normalized.startswith(prefix + "/")
+        for prefix in DATA_LOCK_BYPASS_PREFIXES
+    )
+
+
 @app.before_request
 def lock_request_data():
-    # High-frequency router telemetry uses a dedicated in-memory lock and must not
-    # block SQLite-backed device/event synchronization.
-    if (
-        request.path.startswith("/api/router/dashboard")
-        or request.path.startswith("/api/router/realtime")
-        or request.path.startswith("/api/devices/realtime")
-        or request.path == "/api/realtime"
-        or request.path.startswith("/api/realtime/ws")
-    ):
-        g.data_lock_acquired = False
+    # High-frequency telemetry and services with their own narrow locks must not
+    # be coupled to unrelated state synchronization.
+    g.data_lock_acquired = False
+    if not request_uses_data_lock(request.path):
         return
-    DATA_LOCK.acquire()
+    if not DATA_LOCK.acquire(timeout=DATA_LOCK_REQUEST_TIMEOUT_SECONDS):
+        LOGGER.error("request data lock timeout method=%s path=%s", request.method, request.path)
+        response = jsonify({
+            "ok": False,
+            "error": "HUB_DATA_BUSY",
+            "message": "Hub 数据操作繁忙，请稍后重试",
+        })
+        response.headers["Retry-After"] = "2"
+        return response, 503
     g.data_lock_acquired = True
 
 
@@ -386,23 +445,16 @@ def unlock_request_data(_error=None):
 
 
 def now_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def today_str() -> str:
-    return date.today().isoformat()
+    return datetime.now(BEIJING_TZ).date().isoformat()
 
 
 def time_to_epoch(v: Any) -> float:
-    if not v:
-        return 0.0
-    text = str(v).strip()
-    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"]:
-        try:
-            return datetime.strptime(text[:19], fmt).timestamp()
-        except Exception:
-            pass
-    return 0.0
+    parsed = parse_time_safe(v)
+    return parsed.replace(tzinfo=BEIJING_TZ).timestamp() if parsed else 0.0
 
 
 def load_json(path: Path, default: Any) -> Any:
@@ -482,6 +534,9 @@ def hub_name() -> str:
 
 
 def primary_router_name() -> str:
+    runtime_name = str(globals().get("ROUTER_RUNTIME_NAME", "") or "").strip()
+    if runtime_name:
+        return runtime_name
     return env_compat(
         "PRIMARY_ROUTER_NAME", "PORTMAP_ROUTER_NAME",
         default=str(cfg_get("router.name", "")),
@@ -502,6 +557,92 @@ def host_mac() -> str:
 
 def advertise_url() -> str:
     return env_compat("HUB_ADVERTISE_URL", default=f"http://127.0.0.1:{PORT}").rstrip("/")
+
+
+def parse_default_gateway_ipv4(route_text: str) -> str:
+    """从 /proc/net/route 的文本里取默认网关。
+
+    拆成纯函数是因为 Windows 上根本没有这个文件 —— 直接读文件的版本在非 Linux 上
+    永远走 except 分支，`struct` 忘了 import 也能把测试跑绿（这次就是这么翻车的）。
+    第二列是目的网络，00000000 即默认路由；第三列是网关的小端十六进制。
+    """
+    for line in route_text.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) > 2 and fields[1] == "00000000":
+            try:
+                return socket.inet_ntoa(struct.pack("<I", int(fields[2], 16)))
+            except (ValueError, struct.error):
+                return ""
+    return ""
+
+
+def _default_gateway_ipv4() -> str:
+    try:
+        with open("/proc/net/route", "r", encoding="utf-8") as handle:
+            return parse_default_gateway_ipv4(handle.read())
+    except OSError:
+        return ""
+
+
+def hub_lan_ipv4() -> str:
+    """Hub 自己所在的局域网 IPv4。
+
+    容器跑在 host 网络里，所以朝默认路由开一个**不发包**的 UDP socket，内核选中的出口
+    地址就是宿主机内网地址（实测 192.168.5.46）。不用配置、不用猜网段，也不用枚举网卡
+    —— 多网卡/多 VLAN 时内核给的就是"能出默认路由的那一个"，正是设备该连的那个。
+    """
+    for peer in (_default_gateway_ipv4(), "8.8.8.8"):
+        if not peer:
+            continue
+        try:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.settimeout(0.2)
+                probe.connect((peer, 53))
+                local = str(probe.getsockname()[0])
+            finally:
+                probe.close()
+        except OSError:
+            continue
+        if local and not local.startswith("127."):
+            return local
+    return ""
+
+
+def hub_reachability() -> Dict[str, Any]:
+    """告诉 App「家里该用哪个地址连 Hub」。
+
+    只报局域网直连地址：公网那条要等 Hub 有证书才有意义（App 侧
+    ``HubTransportSecurity`` 明确拒绝公网 http），所以现在故意不报，也不猜。
+    """
+    advertised = advertise_url()
+    lan_ip = hub_lan_ipv4()
+    lan = ""
+    source = ""
+    if advertised and "://127." not in advertised and "://localhost" not in advertised:
+        lan, source = advertised, "advertise"
+    elif lan_ip:
+        lan, source = f"http://{lan_ip}:{PORT}", "detected"
+    return {"ok": True, "lan": lan, "lanSource": source, "lanIp": lan_ip,
+            "port": PORT, "detectedAt": int(time.time())}
+
+
+_QUERY_TOKEN_WARNED: set = set()
+
+
+def _warn_query_string_token() -> None:
+    """Tokens in URLs leak through reverse-proxy access logs; headers are the
+    supported form. Query tokens stay accepted for third-party senders that
+    cannot set headers, but each affected route is surfaced once per process."""
+    route = request.path
+    if route in _QUERY_TOKEN_WARNED or len(_QUERY_TOKEN_WARNED) >= 64:
+        return
+    _QUERY_TOKEN_WARNED.add(route)
+    app.logger.warning(
+        "auth: %s received a token via query string; switch to 'Authorization: Bearer <token>' "
+        "or the X-LabProbe-Token header (query tokens will be rejected in a future release)",
+        route,
+    )
 
 
 def _auth_tokens_from_request() -> List[str]:
@@ -536,6 +677,7 @@ def _auth_tokens_from_request() -> List[str]:
     for arg in ["token", "app_token", "appToken", "hook_token", "hookToken", "key"]:
         v = request.args.get(arg, "").strip()
         if v:
+            _warn_query_string_token()
             tokens.append(v)
 
     return [t for t in tokens if t]
@@ -558,19 +700,94 @@ def _token_matches(candidate: Any, expected: Any) -> bool:
         return False
 
 
+def get_app_tokens() -> List[str]:
+    """Tokens accepted for APP-authenticated calls.
+
+    ``APP_TOKEN_PREVIOUS`` keeps rotation zero-downtime: set it to the old
+    token, restart, update every client, then remove it and restart again.
+    """
+    tokens = [get_app_token()]
+    if os.environ.get("STRICT_TOKEN_SEPARATION") != "1":
+        tokens.append(get_hook_token())
+    previous = str(os.environ.get("APP_TOKEN_PREVIOUS", "") or "").strip()
+    if previous:
+        tokens.append(previous)
+    return [t for t in tokens if t]
+
+
+def get_hook_tokens() -> List[str]:
+    tokens = [get_hook_token()]
+    if os.environ.get("STRICT_TOKEN_SEPARATION") != "1":
+        tokens.append(get_app_token())
+    previous = str(os.environ.get("HOOK_TOKEN_PREVIOUS", "") or "").strip()
+    if previous:
+        tokens.append(previous)
+    return [t for t in tokens if t]
+
+
+_AUTH_FAILURE_WINDOW_SEC = 600
+_AUTH_FAILURE_LIMIT = 15
+_AUTH_BLOCK_SEC = 600
+_AUTH_FAILURES: Dict[str, List[float]] = {}
+_AUTH_BLOCKED: Dict[str, float] = {}
+_AUTH_FAILURE_LOCK = threading.Lock()
+
+
+def _auth_throttled() -> bool:
+    """Bounded brute-force guard for token auth. Thresholds are generous so a
+    shared NAT or the local reverse proxy never locks out normal clients."""
+    ip = request.remote_addr or "unknown"
+    now = time.time()
+    with _AUTH_FAILURE_LOCK:
+        blocked_until = _AUTH_BLOCKED.get(ip, 0.0)
+        if blocked_until:
+            if now < blocked_until:
+                return True
+            _AUTH_BLOCKED.pop(ip, None)
+        if len(_AUTH_FAILURES) > 4096:
+            stale = [key for key, hits in _AUTH_FAILURES.items()
+                     if not hits or now - hits[-1] > _AUTH_FAILURE_WINDOW_SEC]
+            for key in stale:
+                _AUTH_FAILURES.pop(key, None)
+    return False
+
+
+def _register_auth_failure() -> None:
+    ip = request.remote_addr or "unknown"
+    now = time.time()
+    with _AUTH_FAILURE_LOCK:
+        hits = [t for t in _AUTH_FAILURES.get(ip, []) if now - t < _AUTH_FAILURE_WINDOW_SEC]
+        hits.append(now)
+        if len(hits) >= _AUTH_FAILURE_LIMIT:
+            _AUTH_BLOCKED[ip] = now + _AUTH_BLOCK_SEC
+            hits = []
+            LOGGER.warning("auth: %s temporarily blocked after %s failed token attempts", ip, _AUTH_FAILURE_LIMIT)
+        _AUTH_FAILURES[ip] = hits
+
+
+def _authorized(allowed: List[str]) -> bool:
+    if _auth_throttled():
+        return False
+    provided = _auth_tokens_from_request()
+    ok = any(any(_token_matches(t, token) for token in allowed if token) for t in provided)
+    if ok:
+        with _AUTH_FAILURE_LOCK:
+            _AUTH_FAILURES.pop(request.remote_addr or "unknown", None)
+    else:
+        _register_auth_failure()
+    return ok
+
+
 def check_app_token() -> bool:
-    app_token = get_app_token()
-    return any(_token_matches(t, app_token) for t in _auth_tokens_from_request())
+    return _authorized(get_app_tokens())
 
 
 def check_hook_token() -> bool:
-    hook_token = get_hook_token()
-    return any(_token_matches(t, hook_token) for t in _auth_tokens_from_request())
+    return _authorized(get_hook_tokens())
 
 
 def check_read_token() -> bool:
-    allowed = {get_app_token(), get_hook_token()}
-    return any(any(_token_matches(t, token) for token in allowed) for t in _auth_tokens_from_request())
+    return _authorized(get_app_tokens())
 
 
 def add_event(event: Dict[str, Any]) -> Dict[str, Any]:
@@ -755,7 +972,9 @@ def today_online_seconds_from_item(item: Dict[str, Any], now: Optional[datetime]
     leave both empty, so their real daily duration is maintained separately by
     update_daily_online_durations().
     """
-    now = now or datetime.now()
+    now = now or datetime.now(BEIJING_TZ).replace(tzinfo=None)
+    if now.tzinfo is not None:
+        now = now.astimezone(BEIJING_TZ).replace(tzinfo=None)
     midnight = datetime.combine(now.date(), datetime.min.time())
     seconds_since_midnight = max(0, int((now - midnight).total_seconds()))
 
@@ -777,10 +996,21 @@ def update_daily_online_durations(devices: List[Dict[str, Any]], now: Optional[d
     long Hub outage from being counted as confirmed online time. Wireless
     onlinetime/activeTime remains a useful lower-bound seed; wired devices are
     tracked entirely by Hub snapshots.
+
+    Scope: this is *presence* sampling, so ``todayOnlineDurationSec`` and
+    ``daily_online.json`` can only ever answer "has the Hub seen this MAC
+    lately". It is a display aid for the device list and device-history screens
+    and is deliberately **not** a source for 儿童上网 usage numbers: the child
+    guard report reads minute buckets and the firmware counters in
+    :mod:`usage_aggregate` (``/api/router/child-guard/usage``) instead, because a
+    sampled approximation cannot state a natural minute as fact. Never route a
+    child-guard duration through this function.
     """
-    now = now or datetime.now()
+    now = now or datetime.now(BEIJING_TZ).replace(tzinfo=None)
+    if now.tzinfo is not None:
+        now = now.astimezone(BEIJING_TZ).replace(tzinfo=None)
     day = now.date().isoformat()
-    now_epoch = int(now.timestamp())
+    now_epoch = int(now.replace(tzinfo=BEIJING_TZ).timestamp())
     state = load_json(DAILY_ONLINE_FILE, {})
     if not isinstance(state, dict) or state.get("date") != day:
         state = {"date": day, "devices": {}, "updatedAt": now_str()}
@@ -1013,6 +1243,25 @@ def upsert_vpn_address(name: Any, address: Any, source: str = "webhook") -> Tupl
     return item, old
 
 
+def resolve_placeholder_ipv6_address(addr: str, state: Optional[Dict[str, Any]] = None) -> str:
+    clean = clean_saved_value(addr)
+    if not clean:
+        return ""
+    low = clean.lower()
+    if low.startswith("ipv6:") or low.startswith("[ipv6]:"):
+        port = clean.split(":")[-1]
+        st = state if isinstance(state, dict) else load_json(STATE_FILE, {})
+        nas_v6 = (
+            clean_saved_value(st.get("nas", {}).get("exitIpv6"))
+            or clean_saved_value(st.get("nas", {}).get("ipv6"))
+            or clean_saved_value(st.get("router", {}).get("wanIpv6"))
+            or clean_saved_value(st.get("router", {}).get("exitIpv6"))
+        )
+        if nas_v6:
+            return f"[{nas_v6}]:{port}"
+    return clean
+
+
 def vpn_addresses_list(state: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     merged: Dict[str, Dict[str, Any]] = {}
     if isinstance(state, dict):
@@ -1021,19 +1270,19 @@ def vpn_addresses_list(state: Optional[Dict[str, Any]] = None) -> List[Dict[str,
             for k, item in vpn.items():
                 if isinstance(item, dict):
                     name = clean_saved_value(item.get("name")) or k
-                    addr = clean_vpn_address(item.get("address") or item.get("stun"))
+                    addr = resolve_placeholder_ipv6_address(clean_vpn_address(item.get("address") or item.get("stun")), state)
                     if addr:
                         merged[vpn_service_key(name)] = {"name": name, "address": addr, "stun": addr, "source": clean_saved_value(item.get("source")) or "state", "updatedAt": clean_saved_value(item.get("updatedAt"))}
         for legacy_key, default_name in [("luckyStun", "Lucky"), ("stun", "STUN")]:
             item = state.get(legacy_key)
             if isinstance(item, dict):
                 name = clean_saved_value(item.get("name")) or default_name
-                addr = clean_vpn_address(item.get("address") or item.get("stun") or item.get("publicAddress"))
+                addr = resolve_placeholder_ipv6_address(clean_vpn_address(item.get("address") or item.get("stun") or item.get("publicAddress")), state)
                 if addr:
                     merged.setdefault(vpn_service_key(name), {"name": name, "address": addr, "stun": addr, "source": clean_saved_value(item.get("source")) or "legacy", "updatedAt": clean_saved_value(item.get("updatedAt"))})
     for k, item in load_vpn_addresses().items():
         name = clean_saved_value(item.get("name")) or k
-        addr = clean_vpn_address(item.get("address") or item.get("stun"))
+        addr = resolve_placeholder_ipv6_address(clean_vpn_address(item.get("address") or item.get("stun")), state)
         if addr:
             merged[vpn_service_key(name)] = {"name": name, "address": addr, "stun": addr, "source": clean_saved_value(item.get("source")) or "webhook", "updatedAt": clean_saved_value(item.get("updatedAt"))}
     preferred = {"wireguard": 0, "openvpn": 1, "lucky": 2, "easytier": 3, "stun": 4}
@@ -1089,6 +1338,7 @@ def ensure_vpn_addresses_from_events(state: Dict[str, Any]) -> Dict[str, Any]:
         name, addr = vpn_address_from_event(e)
         if not name or not addr:
             continue
+        addr = resolve_placeholder_ipv6_address(addr, state)
         key = vpn_service_key(name)
         if key not in current or not clean_vpn_address(current.get(key, {}).get("address")):
             item, _ = upsert_vpn_address(name, addr, clean_saved_value(e.get("source")) or "event_repair")
@@ -1251,11 +1501,13 @@ def parse_time_safe(v: Any) -> Optional[datetime]:
     if not v:
         return None
     text = str(v).strip()
-    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"]:
-        try:
-            return datetime.strptime(text[:19], fmt)
-        except Exception:
-            pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=BEIJING_TZ)
+        return parsed.astimezone(BEIJING_TZ).replace(tzinfo=None)
+    except (TypeError, ValueError):
+        pass
     return None
 
 
@@ -1602,22 +1854,92 @@ def normalize_ipv6_records(records: Any, current_prefixes: Optional[List[str]] =
 
 
 def local_hub_ipv6_records() -> List[Dict[str, Any]]:
-    out = []
-    for ip in normalize_ipv6_list([get_local_global_ip(True)]):
-        out.append({
+    """Return every usable global IPv6 currently configured on the Hub host.
+
+    Route-source selection remains the primary signal, but exposing only that
+    one address hid stable/compact addresses such as ``prefix::1c3b`` from the
+    APP.  Keep all live global addresses with explicit state/prefix metadata so
+    the APP can prefer a compact stable address while rejecting deprecated or
+    tentative ones.
+    """
+    stamp = now_str()
+    route_src = normalize_ipv6_list([get_route_source_ipv6()])
+    primary_ip = route_src[0] if route_src else ""
+    primary_prefix = ""
+    if primary_ip:
+        try:
+            primary_prefix = str(ipaddress.IPv6Network(f"{primary_ip}/64", strict=False))
+        except Exception:
+            primary_prefix = ""
+
+    rows: List[Dict[str, Any]] = []
+    try:
+        output = subprocess.check_output(
+            ["ip", "-6", "-o", "addr", "show", "scope", "global"],
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        output = ""
+
+    for line in output.splitlines():
+        match = re.search(r"\binet6\s+([0-9A-Fa-f:]+)/\d+", line)
+        if not match:
+            continue
+        values = normalize_ipv6_list([match.group(1)])
+        if not values:
+            continue
+        ip = values[0]
+        lowered = line.lower()
+        if "dadfailed" in lowered:
+            state = "DADFAILED"
+        elif "tentative" in lowered:
+            state = "TENTATIVE"
+        elif "deprecated" in lowered:
+            state = "DEPRECATED"
+        else:
+            state = "REACHABLE"
+        current_prefix = True
+        if primary_prefix:
+            try:
+                current_prefix = str(ipaddress.IPv6Network(f"{ip}/64", strict=False)) == primary_prefix
+            except Exception:
+                current_prefix = False
+        temporary = " temporary " in f" {lowered} " or is_temporary_ipv6(ip, "hub_local_probe")
+        rows.append({
             "ip": ip,
-            "firstSeen": now_str(),
-            "lastSeen": now_str(),
-            "lastReachable": now_str(),
+            "firstSeen": stamp,
+            "lastSeen": stamp,
+            "lastReachable": stamp if state == "REACHABLE" else "",
+            "source": "hub_local_probe",
+            "state": state,
+            "dev": "hub",
+            "currentPrefix": current_prefix,
+            "temporary": temporary,
+            "historical": bool(primary_prefix and not current_prefix and not is_ula_ipv6(ip)),
+            "primary": bool(primary_ip and ip == primary_ip),
+        })
+
+    # Route-source is authoritative fallback if iproute did not expose it.
+    if primary_ip and not any(row.get("ip") == primary_ip for row in rows):
+        rows.append({
+            "ip": primary_ip,
+            "firstSeen": stamp,
+            "lastSeen": stamp,
+            "lastReachable": stamp,
             "source": "hub_local_probe",
             "state": "REACHABLE",
             "dev": "hub",
             "currentPrefix": True,
-            "temporary": is_temporary_ipv6(ip, "hub_local_probe"),
+            "temporary": is_temporary_ipv6(primary_ip, "hub_local_probe"),
             "historical": False,
             "primary": True,
         })
-    return out
+
+    dedup: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        dedup[row["ip"]] = row
+    return list(dedup.values())[:24]
 
 
 def configured_nas_macs() -> set:
@@ -1635,11 +1957,8 @@ def configured_nas_macs() -> set:
     return {norm_mac(x) for x in vals if norm_mac(x)}
 
 
-
 def parse_ipv6_neighbor_text(text: str) -> List[Dict[str, Any]]:
-    """Parse `ip -6 neigh show` text lines from router agent.
-    Example: 2409:... dev br-lan lladdr 6c:1f:f7:76:71:04 REACHABLE
-    """
+    """Parse `ip -6 neigh show` text lines from router agent."""
     out: List[Dict[str, Any]] = []
     for line in str(text or "").splitlines():
         raw = line.strip()
@@ -1653,6 +1972,7 @@ def parse_ipv6_neighbor_text(text: str) -> List[Dict[str, Any]]:
         if mac and ips:
             out.append({"mac": mac, "ip": ips[0], "state": clean_saved_value(m.group("state")), "dev": clean_saved_value(m.group("dev")), "seenAt": now_str(), "source": "router_ndp"})
     return out
+
 
 def parse_ipv6_neighbors(payload: Any) -> List[Dict[str, Any]]:
     if not isinstance(payload, dict):
@@ -1703,88 +2023,12 @@ def parse_ipv6_neighbors(payload: Any) -> List[Dict[str, Any]]:
                     "source": "dhcpv6_lease",
                 })
 
-    # 去重：同一个 MAC + IPv6 只保留一次。
     dedup: Dict[str, Dict[str, Any]] = {}
     for n in out:
         key = f"{norm_mac(n.get('mac'))}|{clean_saved_value(n.get('ip'))}"
         if key.strip("|"):
             dedup[key] = n
     return list(dedup.values())
-
-
-def merge_ipv6_neighbors_to_archive(neighbors: List[Dict[str, Any]], current_prefixes: Optional[List[str]] = None) -> int:
-    if not neighbors:
-        return 0
-    current_prefixes = current_prefixes or []
-    archive = load_device_archive()
-    changed = 0
-    nas_macs = configured_nas_macs()
-    local_records = local_hub_ipv6_records()
-    local_lan_ipv4 = get_local_lan_ipv4()
-    for n in neighbors:
-        mac = norm_mac(n.get("mac"))
-        ip = clean_saved_value(n.get("ip"))
-        if not mac or not ip:
-            continue
-        old = archive.get(mac, {})
-        is_nas = mac in nas_macs or bool(
-            local_lan_ipv4 and clean_saved_value(old.get("ip") or old.get("lastIp")) == local_lan_ipv4
-        )
-        old_records = normalize_ipv6_records(old.get("ipv6Records") or old.get("ipv6List") or [], current_prefixes)
-        by_ip = {r.get("ip"): r for r in old_records if r.get("ip")}
-
-        source = clean_saved_value(n.get("source")) or "router_ndp"
-        if is_nas:
-            # Router NDP for the Hub/NAS is only cross-check data. The Hub's
-            # own local probe has higher authority and must not be overwritten.
-            source = "router_ndp_crosscheck"
-        seen_at = clean_saved_value(n.get("seenAt")) or now_str()
-        rec = by_ip.get(ip, {"ip": ip, "firstSeen": seen_at})
-        rec["lastSeen"] = seen_at
-        rec["source"] = source
-        rec["state"] = clean_saved_value(n.get("state"))
-        rec["dev"] = clean_saved_value(n.get("dev"))
-        rec["currentPrefix"] = ipv6_in_prefixes(ip, current_prefixes)
-        rec["temporary"] = is_temporary_ipv6(ip, source)
-        rec["primary"] = False
-        if rec["state"].upper() in ["REACHABLE", "DELAY", "PROBE", "LEASED"]:
-            rec["lastReachable"] = seen_at
-        rec["historical"] = bool(current_prefixes and not rec["currentPrefix"] and not is_ula_ipv6(ip))
-        by_ip[ip] = rec
-
-        if is_nas:
-            for local_rec in local_records:
-                local_ip = local_rec.get("ip")
-                if local_ip:
-                    existing = by_ip.get(local_ip, {"ip": local_ip, "firstSeen": local_rec.get("firstSeen")})
-                    existing.update(local_rec)
-                    by_ip[local_ip] = existing
-
-        # Re-evaluate existing records after a router mode/prefix change. Old
-        # GUA from the previous prefix stays as history, but no longer wins.
-        merged_records = normalize_ipv6_records(list(by_ip.values()), current_prefixes)
-        best = pick_primary_ipv6(merged_records)
-        for record in merged_records:
-            record["primary"] = bool(best and record.get("ip") == best)
-        ipv6_list = [best] + [r["ip"] for r in sorted(merged_records, key=score_ipv6_record, reverse=True) if r.get("ip") != best]
-        ipv6_list = normalize_ipv6_list(ipv6_list)
-        if merged_records != old.get("ipv6Records") or ipv6_list != old.get("ipv6List") or best != old.get("ipv6"):
-            old["ipv6Records"] = merged_records
-            old["ipv6List"] = ipv6_list
-            if best:
-                old["ipv6"] = best
-                old["ipv6Address"] = best
-                old["globalIpv6"] = best
-            old["ipv6UpdatedAt"] = now_str()
-            changed += 1
-        old["mac"] = mac
-        old["ndpState"] = n.get("state")
-        old["ndpDev"] = n.get("dev")
-        old["archivedAt"] = now_str()
-        archive[mac] = old
-    save_device_archive(archive)
-    return changed
-
 
 def attach_hub_local_ipv6_to_nas_devices(devices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Attach Hub-host IPv6 as the authoritative primary on the NAS device."""
@@ -2191,7 +2435,9 @@ def api_router_push():
     payload = request.get_json(silent=True) or {}
     typ = str(payload.get("type") or "snapshot").strip()
     ts = payload.get("ts")
-    event_time = datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S") if ts else now_str()
+    # Router timestamps are epoch seconds; always render them in the same
+    # Beijing calendar used by /api/daily and the assistant tool.
+    event_time = datetime.fromtimestamp(float(ts), tz=BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S") if ts else now_str()
 
     if typ == "snapshot":
         state = load_json(STATE_FILE, {})
@@ -2356,6 +2602,12 @@ def status_document() -> Dict[str, Any]:
     }
     state["vpnStunAddresses"] = vpn_addresses_list(state)
     state["vpnAddresses"] = state["vpnStunAddresses"]
+    stun_srv = globals().get("STUN_SERVICE")
+    if stun_srv is not None:
+        try:
+            state["stunRules"] = stun_srv.rows()
+        except Exception:
+            pass
     devices_state = load_json(DEVICES_FILE, {"updatedAt": None})
     state["devicesUpdatedAt"] = devices_state.get("updatedAt")
     if isinstance(state.get("hub"), dict):
@@ -2481,13 +2733,25 @@ def agent_status_for(router: str) -> Dict[str, Any]:
     return statuses.get(router, {}) if isinstance(statuses, dict) and isinstance(statuses.get(router), dict) else {}
 
 
+def _normalize_router_alias(name: str) -> str:
+    cleaned = clean_saved_value(name).casefold()
+    for prefix in ("ruijie-", "ruijie_", "ruijie ", "rg-", "rg_"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix):].strip("-_ ")
+    return cleaned.replace("-", "").replace("_", "").replace(" ", "")
+
+
 def resolve_agent_router(preferred: str) -> str:
     statuses = load_json(AGENT_STATUS_FILE, {})
     if not isinstance(statuses, dict):
         return preferred
     preferred = clean_saved_value(preferred)
-    if preferred and isinstance(statuses.get(preferred), dict):
+    now_epoch = time.time()
+    pref_status = statuses.get(preferred) if preferred and isinstance(statuses.get(preferred), dict) else None
+    pref_epoch = time_to_epoch(pref_status.get("lastSeenAt") or pref_status.get("time") or 0) if pref_status else 0
+    if pref_status and (now_epoch - pref_epoch) <= 180:
         return preferred
+
     reported = [
         (clean_saved_value(name), value)
         for name, value in statuses.items()
@@ -2495,12 +2759,27 @@ def resolve_agent_router(preferred: str) -> str:
     ]
     if not reported:
         return preferred
+
+    if preferred:
+        pref_norm = _normalize_router_alias(preferred)
+        for name, value in reported:
+            if _normalize_router_alias(name) == pref_norm:
+                c_epoch = time_to_epoch(value.get("lastSeenAt") or value.get("time") or 0)
+                if c_epoch > pref_epoch:
+                    return name
+
     online = sorted(
         reported,
         key=lambda item: time_to_epoch(item[1].get("lastSeenAt") or item[1].get("time") or 0),
         reverse=True,
     )
-    return online[0][0] if online else preferred
+    if online:
+        top_name, top_val = online[0]
+        top_epoch = time_to_epoch(top_val.get("lastSeenAt") or top_val.get("time") or 0)
+        if top_epoch > 0 and (pref_epoch == 0 or (now_epoch - pref_epoch > 600 and (now_epoch - top_epoch) <= 180)):
+            return top_name
+
+    return preferred if pref_status else (online[0][0] if online else preferred)
 
 
 def latest_agent_command(router: str, action: str = "update") -> Dict[str, Any]:
@@ -2518,6 +2797,16 @@ def latest_agent_command(router: str, action: str = "update") -> Dict[str, Any]:
     )
 
 
+def notify_agent_commands_changed() -> None:
+    cond = globals().get("_AGENT_COMMAND_CONDITION")
+    if cond is not None:
+        try:
+            with cond:
+                cond.notify_all()
+        except Exception:
+            pass
+
+
 def agent_command_by_id(command_id: str, router: str = "", action: str = "") -> Dict[str, Any]:
     data = load_json(AGENT_UPDATE_COMMANDS_FILE, {"commands": []})
     rows = data.get("commands", []) if isinstance(data, dict) else []
@@ -2527,7 +2816,6 @@ def agent_command_by_id(command_id: str, router: str = "", action: str = "") -> 
             for row in reversed(rows)
             if isinstance(row, dict)
             and row.get("id") == command_id
-            and (not router or row.get("router") == router)
             and (not action or row.get("action") == action)
         ),
         {},
@@ -2587,6 +2875,7 @@ def api_agent_update_request():
     commands = data.get("commands", []) if isinstance(data, dict) else []
     commands.append(command)
     save_json(AGENT_UPDATE_COMMANDS_FILE, {"commands": commands[-100:]})
+    notify_agent_commands_changed()
     return jsonify({"ok": True, "commandId": command["id"], "targetVersion": target, "message": "Rust Agent 更新指令已发送"})
 
 
@@ -2623,6 +2912,7 @@ def api_agent_cleanup_request():
     commands = data.get("commands", []) if isinstance(data, dict) else []
     commands.append(command)
     save_json(AGENT_UPDATE_COMMANDS_FILE, {"commands": commands[-100:]})
+    notify_agent_commands_changed()
     return jsonify({
         "ok": True,
         "commandId": command["id"],
@@ -2668,7 +2958,26 @@ def api_router_agent_commands():
     router = clean_saved_value(request.args.get("router")) or primary_router_name()
     data = load_json(AGENT_UPDATE_COMMANDS_FILE, {"commands": []})
     commands = data.get("commands", []) if isinstance(data, dict) else []
-    pending = [row for row in commands if isinstance(row, dict) and row.get("router") == router and row.get("state") == "pending"][:5]
+
+    def matches_router(cmd_router: str) -> bool:
+        cmd_r = clean_saved_value(cmd_router)
+        if not cmd_r or cmd_r in ("router", "default"):
+            return True
+        if not router or router in ("router", "default"):
+            return True
+        primary = primary_router_name()
+        return (
+            cmd_r.lower() == router.lower()
+            or (primary and cmd_r.lower() == primary.lower())
+            or (primary and router.lower() == primary.lower())
+        )
+
+    pending = [
+        row for row in commands
+        if isinstance(row, dict)
+        and matches_router(row.get("router", ""))
+        and row.get("state") == "pending"
+    ][:5]
     return jsonify({"ok": True, "commands": pending, "time": now_str()})
 
 
@@ -2698,6 +3007,7 @@ def api_router_agent_ack():
             break
     if changed:
         save_json(AGENT_UPDATE_COMMANDS_FILE, {"commands": commands})
+        notify_agent_commands_changed()
     return jsonify({"ok": True, "acknowledged": changed})
 
 
@@ -2734,6 +3044,1171 @@ def api_router_agent_status():
     if changed:
         save_json(AGENT_UPDATE_COMMANDS_FILE, {"commands": commands})
     return jsonify({"ok": True, "time": now_str()})
+
+
+def _child_guard_router(payload: Optional[Dict[str, Any]] = None) -> str:
+    body = payload if isinstance(payload, dict) else {}
+    requested = clean_saved_value(
+        body.get("router") or request.args.get("router") or primary_router_name()
+    ) or "router"
+    return resolve_agent_router(requested) or requested
+
+
+def child_guard_usage_router(payload: Optional[Dict[str, Any]] = None) -> str:
+    """Hub 侧 usage 数据的归属键：写入与读取必须用同一个规范化名字。
+
+    中继推送 body/query 里都没有 router（它只会 POST 桶数据），所以写入只能
+    落到 ``primary_router_name()``；App 读取时却常常带 ``?router=Ruijie BE72``。
+    不规范化就会变成两台互不相干的设备。
+    """
+    return child_guard_router_alias(_child_guard_router(payload)) or "router"
+
+
+# usage_aggregate 的 ingest 路由需要同一个键，但它在自己的模块里，所以这里挂
+# 一个显式的钩子而不是让它猜。
+CHILD_GUARD_USAGE_ROUTER: Callable[..., str] = child_guard_usage_router
+
+
+# 同步等多久。反代（Lucky）的 upstream 超时比这短得多，等满 35 秒它会先放弃，
+# 用户看到的是整页 502 而不是「路由器还在处理」。超过这个时间就交回 commandId。
+CHILD_GUARD_SYNC_WAIT_SECONDS = 8.0
+
+# 命令 backed 的读接口里只有 get_users 需要 Hub 补统计字段。注册表而不是参数，
+# 是为了让「同步返回」和「异步轮询」两条路补的是同一份字段 —— 否则 App 轮询拿到的
+# 设备列表会缺 todayMinutes，把「暂无数据」显示成 0 分钟。
+_CHILD_GUARD_ENRICHERS: Dict[str, Callable[[Dict[str, Any], str], Dict[str, Any]]] = {}
+
+
+def _child_guard_finalize(action: str, result: Dict[str, Any], router: str,
+                          body: Dict[str, Any]) -> Dict[str, Any]:
+    result.setdefault("ok", True)
+    result.setdefault("router", router)
+    _child_guard_remember_devices(action, result, router, body)
+    enrich = _CHILD_GUARD_ENRICHERS.get(action)
+    if enrich is not None:
+        try:
+            result = enrich(result, router)
+        except Exception:  # pragma: no cover - 页面读取不能因为补充字段失败
+            LOGGER.warning("child guard enrich failed for %s", action, exc_info=True)
+    return result
+
+
+def _child_guard_execute(action: str, payload: Optional[Dict[str, Any]] = None, *,
+                         success_status: int = 200,
+                         enrich: Optional[Callable[[Dict[str, Any], str], Dict[str, Any]]] = None,
+                         wait_seconds: Optional[float] = None):
+    if enrich is not None:
+        _CHILD_GUARD_ENRICHERS.setdefault(action, enrich)
+    body = payload if isinstance(payload, dict) else {}
+    router = _child_guard_router(body)
+    command = CHILD_GUARD_COMMANDS.enqueue(router, action, body)
+    notify_agent_commands_changed()
+    timeout = CHILD_GUARD_SYNC_WAIT_SECONDS if wait_seconds is None else max(0.0, float(wait_seconds))
+    completed = CHILD_GUARD_COMMANDS.wait(command["id"], timeout_seconds=timeout)
+    if completed.state == "done":
+        return jsonify(_child_guard_finalize(action, dict(completed.result), router, body)), success_status
+    if completed.state == "timeout":
+        return jsonify({"ok": True, "pending": True, "commandId": command["id"],
+                        "action": action, "router": router}), 202
+    result = dict(completed.result)
+    return jsonify({"ok": False, "router": router, "commandId": command["id"],
+                    "errorCode": clean_saved_value(result.get("errorCode")) or "agent_failed",
+                    "error": completed.error or clean_saved_value(result.get("error")) or "儿童上网操作失败",
+                    "rollback": result.get("rollback")}), 409
+
+
+#: 计划与运行态这两读要穿过 Lucky 反向代理：Hub 等路由器等到第 35 秒，反代早
+#: 就回了一整页 502 HTML，App 拿到的比「旧一点的真数据」更没用。所以读接口一律
+#: 缓存优先 —— 有快照就立刻返回，把真读丢到后台，ack 到达时观察者刷新缓存。
+CHILD_GUARD_PLANS_TTL_SECONDS = 900
+CHILD_GUARD_RUNTIME_TTL_SECONDS = 60
+#: 同一台设备、同一个动作，这么久之内只替用户补读一次路由器。
+CHILD_GUARD_REFRESH_GAP_SECONDS = 30.0
+_CHILD_GUARD_REFRESH_AT: Dict[str, float] = {}
+_CHILD_GUARD_REFRESH_LOCK = threading.Lock()
+
+
+def _child_guard_refresh_async(key: str, action: str,
+                               payload: Dict[str, Any]) -> None:
+    """把一次读丢进队列就走，不占这次 HTTP 请求的时间。"""
+    signature = f"{key}|{action}|{payload.get('uid') or ''}"
+    now = time.time()
+    with _CHILD_GUARD_REFRESH_LOCK:
+        if now - _CHILD_GUARD_REFRESH_AT.get(signature, 0.0) < CHILD_GUARD_REFRESH_GAP_SECONDS:
+            return
+        _CHILD_GUARD_REFRESH_AT[signature] = now
+    try:
+        CHILD_GUARD_COMMANDS.enqueue(key, action, payload)
+        notify_agent_commands_changed()
+    except Exception:  # pragma: no cover - 补读失败下次还会再试
+        LOGGER.debug("child guard background refresh enqueue failed (%s)", action,
+                     exc_info=True)
+
+
+def _child_guard_plans_snapshot(key: str, uid: str) -> Optional[Dict[str, Any]]:
+    """Hub 读过的这份计划列表；None = 这台设备从没成功读到过计划。"""
+    store = _usage_aggregate_store()
+    if store is None:
+        return None
+    plans = store.guard_plan_snapshot(key, uid)
+    if plans is None:
+        return None
+    return {"uid": uid, "plans": plans, "updatedAt": store.guard_plans_updated_at(key, uid)}
+
+
+def _child_guard_runtime_snapshot(key: str, uid: str) -> Optional[Dict[str, Any]]:
+    """设备目录里的封禁状态 —— ``get_users`` 和禁网 ack 都会更新它。
+
+    App 只从 runtime 读「有没有被禁网、禁到什么时候」这两个数（``policyIds``
+    一类字段界面上没人用），而这两个数 Hub 已经有一份和列表页同源的。
+    """
+    store = _usage_aggregate_store()
+    row = store.guard_device(key, uid) if store is not None else None
+    if not row:
+        return None
+    passed = int(row.get("passUntilEpoch") or 0)
+    on_pass = passed > int(time.time())
+    return {
+        "uid": uid,
+        "runtime": {
+            "uid": row.get("uid") or uid,
+            # 放行期间固件的 skip ipset 让 block 不生效，所以「此刻能不能上网」必须
+            # 同时看两个字段，不能只抄 block。
+            "blocked": bool(row.get("blocked")) and not on_pass,
+            "blockedUntilEpoch": 0 if on_pass else int(row.get("blockedUntilEpoch") or 0),
+            "passUntilEpoch": passed,
+        },
+        "updatedAt": int(row.get("updatedAt") or 0),
+    }
+
+
+def _child_guard_cached_read(action: str, agent_router: str, payload: Dict[str, Any],
+                             snapshot: Optional[Dict[str, Any]],
+                             ttl_seconds: int, *, refresh_when_stale: bool = True):
+    """命中缓存就直接回 Flask 响应，没命中回 ``None`` 让调用方去问路由器。
+
+    ``snapshot`` 过期时照样返回它，只是顺手补一次后台读：界面上「3 分钟前的计划」
+    远好过一整页 HTML。``refresh_when_stale=False`` 留给那些「问了路由器也只会
+    失败」的读 —— 见 ``get_runtime_state``。
+    """
+    if not snapshot:
+        return None
+    age = max(0, int(time.time()) - int(snapshot.get("updatedAt") or 0))
+    stale = age > ttl_seconds
+    body = {**snapshot, "ok": True, "router": agent_router,
+            "cached": True, "cacheAgeSeconds": age, "stale": stale}
+    if stale and refresh_when_stale:
+        _child_guard_refresh_async(agent_router, action, payload)
+    return jsonify(body), 200
+
+
+@app.route("/api/router/child-guard/command/<command_id>", methods=["GET"])
+def api_child_guard_command(command_id: str):
+    """异步命令的结果查询：``pending`` 表示路由器还没 ack，App 继续轮询这个地址。"""
+    if not check_read_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    cid = str(command_id or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{24}", cid):
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": "unknown command"}), 400
+    official = OFFICIAL_CHILD_GUARD.status(cid)
+    if official is not None:
+        return jsonify(official), 200 if official.get("ok") else 409
+    row = CHILD_GUARD_COMMANDS.record(cid)
+    if not row:
+        return jsonify({"ok": False, "errorCode": "not_found", "error": "command not found"}), 404
+    action = str(row.get("action") or "")
+    state = str(row.get("status") or "pending")
+    if state not in {"done", "failed"}:
+        return jsonify({"ok": True, "pending": True, "commandId": cid,
+                        "state": state, "action": action}), 200
+    router = str(row.get("router") or "")
+    body = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+    result = row.get("result") if isinstance(row.get("result"), dict) else {}
+    if state == "done":
+        return jsonify(_child_guard_finalize(action, dict(result), router, body)), 200
+    return jsonify({"ok": False, "commandId": cid, "state": "failed", "action": action,
+                    "errorCode": clean_saved_value(result.get("errorCode")) or "agent_failed",
+                    "error": str(row.get("error") or clean_saved_value(result.get("error")) or "儿童上网操作失败"),
+                    "rollback": result.get("rollback")}), 409
+
+
+@app.route("/api/router/child-guard/master", methods=["GET", "POST"])
+def api_child_guard_master():
+    if request.method == "GET":
+        if not check_read_token():
+            return jsonify({"ok": False, "error": "unauthorized"}), 401
+        return _child_guard_execute("get_master_state")
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get("enabled"), bool):
+        return jsonify({"ok": False, "error": "enabled must be boolean"}), 400
+    return _child_guard_execute("set_master_enabled", {"enabled": body["enabled"], "router": body.get("router")})
+
+
+@app.route("/api/router/child-guard/capabilities", methods=["GET"])
+def api_child_guard_capabilities():
+    if not check_read_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    return _child_guard_execute("get_capabilities")
+
+
+@app.route("/api/router/child-guard/devices", methods=["GET"])
+def api_child_guard_devices():
+    """受管控设备列表。成员关系来自路由器，但 ``todayMinutes`` / ``hasAttention`` /
+    ``online`` 这些统计字段只能由 Hub 的分钟行算出 —— 缺了它们 App 会把
+    ``optInt("todayMinutes", 0)`` 静默显示成 0 分钟。"""
+    if not check_read_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    return _child_guard_execute("get_users", enrich=_child_guard_devices_enriched)
+
+
+
+@app.route("/api/router/child-guard/devices/<uid>/plans", methods=["GET", "POST"])
+def api_child_guard_plans(uid: str):
+    try:
+        normalized_uid = validate_child_guard_uid(uid)
+    except ChildGuardValidationError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+    if request.method == "GET":
+        if not check_read_token():
+            return jsonify({"ok": False, "error": "unauthorized"}), 401
+        payload = {"uid": normalized_uid}
+        agent_router = _child_guard_router(payload)
+        cached = _child_guard_cached_read(
+            "get_plans", agent_router, payload,
+            _child_guard_plans_snapshot(_child_guard_router_key(agent_router), normalized_uid),
+            CHILD_GUARD_PLANS_TTL_SECONDS)
+        if cached is not None:
+            return cached
+        return _child_guard_execute("get_plans", payload)
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        body = request.get_json(silent=True) or {}
+        plan = clean_child_guard_plan(body)
+    except ChildGuardValidationError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+    return _child_guard_execute("create_plan", {"uid": normalized_uid, "plan": plan,
+                                                 "router": body.get("router")}, success_status=201)
+
+
+@app.route("/api/router/child-guard/devices/<uid>/plans/enabled-all", methods=["POST"])
+def api_child_guard_plans_enabled_all(uid: str):
+    """一台设备的开关一次写完它所有计划。
+
+    逐条发 ``set_plan_enabled`` 看着等价，实际每条写都要中继跑一轮
+    ``/etc/init.d/child_guard reload`` —— 真机 40 秒以上，还会先把 iptables 的
+    child_guard 链拆下来。四台设备各两条规则就是 8 次写、路由器连续 busy 一分多钟，
+    这期间所有 Hub 请求都卡住，界面上反复弹「儿童守护请求失败」。
+    """
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        normalized_uid = validate_child_guard_uid(uid)
+    except ChildGuardValidationError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+    body = request.get_json(silent=True) or {}
+    return _child_guard_execute("set_all_plans_enabled", {
+        "uid": normalized_uid,
+        "enabled": bool(body.get("enabled")),
+        "router": body.get("router"),
+    })
+
+
+@app.route("/api/router/child-guard/devices/<uid>/plans/<plan_id>", methods=["PUT", "DELETE"])
+def api_child_guard_plan_item(uid: str, plan_id: str):
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        normalized_uid = validate_child_guard_uid(uid)
+        normalized_plan_id = validate_child_guard_plan_id(plan_id)
+        body = request.get_json(silent=True) or {}
+        if request.method == "PUT":
+            plan = clean_child_guard_plan(body, plan_id=normalized_plan_id)
+            return _child_guard_execute("update_plan", {"uid": normalized_uid,
+                                                         "planId": normalized_plan_id,
+                                                         "plan": plan, "router": body.get("router")})
+        return _child_guard_execute("delete_plan", {"uid": normalized_uid,
+                                                     "planId": normalized_plan_id,
+                                                     "router": body.get("router")})
+    except ChildGuardValidationError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+
+
+@app.route("/api/router/child-guard/devices/<uid>/plans/<plan_id>/enabled", methods=["POST"])
+def api_child_guard_plan_enabled(uid: str, plan_id: str):
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        normalized_uid = validate_child_guard_uid(uid)
+        normalized_plan_id = validate_child_guard_plan_id(plan_id)
+        body = request.get_json(silent=True) or {}
+        if not isinstance(body.get("enabled"), bool):
+            raise ChildGuardValidationError("enabled must be a boolean")
+    except ChildGuardValidationError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+    return _child_guard_execute("set_plan_enabled", {"uid": normalized_uid,
+                                                      "planId": normalized_plan_id,
+                                                      "enabled": body["enabled"],
+                                                      "router": body.get("router")})
+
+
+@app.route("/api/router/child-guard/devices/<uid>/runtime", methods=["GET"])
+def api_child_guard_runtime(uid: str):
+    if not check_read_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        normalized_uid = validate_child_guard_uid(uid)
+    except ChildGuardValidationError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+    payload = {"uid": normalized_uid}
+    agent_router = _child_guard_router(payload)
+    cached = _child_guard_cached_read(
+        "get_runtime_state", agent_router, payload,
+        _child_guard_runtime_snapshot(_child_guard_router_key(agent_router), normalized_uid),
+        CHILD_GUARD_RUNTIME_TTL_SECONDS,
+        # BE72 上的 ``ubus call sniffer.user show`` / ``sniffer.policy show`` 实测
+        # 8 秒必超时（2026-09-20 直接在路由器上跑过），所以这一读的后台补读只会
+        # 稳定制造失败：封禁状态本来就由 ``get_users`` 和禁网 ack 从 UCI 里带回来。
+        refresh_when_stale=False)
+    if cached is not None:
+        return cached
+    return _child_guard_execute("get_runtime_state", payload)
+
+
+@app.route("/api/router/child-guard/devices/<uid>/usage", methods=["GET"])
+def api_child_guard_usage(uid: str):
+    """Per-device traffic usage (daily totals + recent rates) from flow_audit."""
+    if not check_read_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        normalized_uid = validate_child_guard_uid(uid)
+    except ChildGuardValidationError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+    return _child_guard_execute("get_usage", {"uid": normalized_uid})
+
+
+# --- 上网统计 (official-style usage report) ---------------------------------
+#
+# The router samples the sniffer dump every 60s, folds it into hourly/app
+# buckets and pushes them here; the Hub is our cloud. The App reads this
+# endpoint, so the page keeps working when the router reboots or is briefly
+# unreachable — and it never has to wait on a router round-trip for history.
+
+_CHILD_GUARD_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _child_guard_raw(action: str, payload: Optional[Dict[str, Any]] = None,
+                     timeout_seconds: float = 35.0) -> Optional[Dict[str, Any]]:
+    """Like ``_child_guard_execute`` but returns the raw result instead of a
+    Flask response, for callers that only need the data."""
+    body = payload if isinstance(payload, dict) else {}
+    router = _child_guard_router(body)
+    command = CHILD_GUARD_COMMANDS.enqueue(router, action, body)
+    notify_agent_commands_changed()
+    completed = CHILD_GUARD_COMMANDS.wait(command["id"], timeout_seconds=timeout_seconds)
+    if completed.state != "done":
+        return None
+    result = dict(completed.result)
+    _child_guard_remember_devices(action, result, router, body)
+    return result
+
+
+# --- Hub-side child-guard state (reads never touch the router) ---------------
+
+
+def _child_guard_router_key(router: Optional[str] = None) -> str:
+    """usage/device 表共用的 router 归属键；无请求上下文时用主路由器名。"""
+    if router is not None:
+        return child_guard_router_alias(router) or "router"
+    try:
+        return child_guard_usage_router()
+    except Exception:  # pragma: no cover - 后台线程里没有请求上下文
+        return child_guard_router_alias(primary_router_name()) or "router"
+
+
+def _child_guard_remember_devices(action: str, result: Dict[str, Any],
+                                  router: str,
+                                  payload: Optional[Dict[str, Any]] = None) -> None:
+    """把 uid -> MACs/名称/封禁 写进 Hub 的 SQLite。
+
+    挂载点就是「Hub 确实拿到了一次路由器结果」的地方：``get_users`` 的整表快照、
+    ``add_device`` 的新增成员、``pause_device``/``resume_device`` 的封禁时间、
+    ``remove_device`` 的注销，以及中继异步 ack 回来的同一批结果。之后
+    ``_child_guard_macs_for_uid``、设备列表和 overview 都是纯本地读。
+
+    计划（``get_plans`` 和增删改）走 ``_child_guard_remember_plans``，同一份快照
+    让总览能在不碰路由器的前提下说出「禁网中 · 还有 139 分钟」。
+    """
+    store = _usage_aggregate_store()
+    if store is None or not isinstance(result, dict):
+        return
+    key = child_guard_router_alias(router) or "router"
+    body = payload if isinstance(payload, dict) else {}
+    try:
+        if isinstance(result.get("masterEnabled"), bool) and result.get("masterSupported") is True:
+            store.remember_guard_master(key, result["masterEnabled"], to_int(result.get("masterRevision"), 0))
+        if action in ("get_users", "add_device", "remove_device"):
+            version = int(result.get("membershipVersion") or 0)
+            devices = result.get("devices") if action == "get_users" else [{
+                "uid": result.get("uid") or body.get("uid"),
+                "macs": result.get("macs") or body.get("macs"),
+                "name": result.get("name") or body.get("deviceName") or body.get("name"),
+            }]
+            if isinstance(devices, list):
+                store.reconcile_guard_membership(key, action, devices,
+                    result.get("removedUids") or result.get("uid") or body.get("uid"), version)
+        elif action in ("pause_device", "resume_device"):
+            until = to_int(result.get("blockedUntilEpoch"), 0) or to_int(body.get("untilEpoch"), 0)
+            store.remember_guard_devices(key, [{
+                "uid": result.get("uid") or body.get("uid"),
+                "blocked": action == "pause_device",
+                "blockedUntilEpoch": until if action == "pause_device" else 0,
+            }])
+        elif action == "set_device_pass":
+            # 只更新放行截止时间：block 是另一件事，不能顺手改写。
+            store.remember_guard_devices(key, [{
+                "uid": result.get("uid") or body.get("uid"),
+                "pausedUntilEpoch": to_int(result.get("passUntilEpoch"),
+                                           to_int(body.get("untilEpoch"), 0)),
+            }])
+        else:
+            _child_guard_remember_plans(store, key, action, result, body)
+    except Exception:  # pragma: no cover - 缓存失败不能拖垮业务响应
+        LOGGER.warning("child guard device cache write failed (%s)", action, exc_info=True)
+
+
+def _child_guard_remember_plans(store: Any, key: str, action: str,
+                                result: Dict[str, Any],
+                                body: Dict[str, Any]) -> None:
+    """缓存「这台设备的计划列表」，供 overview 离线算生效态。
+
+    只有 ``get_plans`` 给的是完整快照；增/改/删是在已有快照上打补丁。缓存里
+    没有这台设备时**不**凭空写一条 —— 「只见过 1 条计划」和「一共 3 条计划」
+    会被总览说成两句完全不同的话，宁可留空让界面显示未知。
+    """
+    uid = result.get("uid") or body.get("uid")
+    if not str(uid or "").strip():
+        return
+    if action in ("get_plans", "set_all_plans_enabled"):
+        # 「全设备开关」一次写完，回的就是这台设备的完整计划快照，和 get_plans 同源。
+        plans = result.get("plans")
+        if isinstance(plans, list):
+            store.remember_guard_plans(key, uid, [p for p in plans if isinstance(p, dict)])
+        return
+    if action not in ("create_plan", "update_plan", "delete_plan", "set_plan_enabled"):
+        return
+    # 增删改的 ack 只带回收被改的那一条，总览要的是「这台设备一共有哪几条计划」，
+    # 所以在本地缓存的那份完整快照上做替换/删除。读的是本地 SQLite，不碰路由器。
+    cached = store.guard_plan_snapshot(key, uid)
+    if cached is None:
+        return
+    plan = result.get("plan") if isinstance(result.get("plan"), dict) else None
+    plan_id = str((plan or {}).get("id") or body.get("planId") or "").strip().lower()
+    if not plan_id:
+        return
+
+    def is_wanted(item: Dict[str, Any]) -> bool:
+        return str(item.get("id") or "").strip().lower() == plan_id
+
+    kept = [item for item in cached if not is_wanted(item)]
+    if action == "delete_plan" or plan is None:
+        store.remember_guard_plans(key, uid, kept)
+        return
+    previous = next((item for item in cached if is_wanted(item)), None)
+    store.remember_guard_plans(key, uid, kept + [{**(previous or {}), **plan}])
+
+
+def _child_guard_on_command_result(command: Dict[str, Any]) -> None:
+    """``RouterCommandStore`` 观察者：ack 到达时就落盘。
+
+    等待方超时不代表结果没回来；只在响应路径上落盘会让 Hub 重启后有一段
+    「认不出 uid」的空窗，所以这里也补一份。
+    """
+    if not isinstance(command, dict) or command.get("status") != "done":
+        return
+    result = command.get("result")
+    if not isinstance(result, dict):
+        return
+    _child_guard_remember_devices(
+        str(command.get("action") or ""), result,
+        str(command.get("router") or ""), command.get("payload") or {},
+    )
+    if command.get("action") == "get_users":
+        try:
+            OFFICIAL_CHILD_GUARD.observe(str(command.get("router") or ""), result.get("devices"))
+        except Exception:
+            LOGGER.warning("official child guard reconciliation could not inspect router list")
+
+
+CHILD_GUARD_COMMANDS.add_result_observer(_child_guard_on_command_result)
+
+
+def _official_child_guard_identity(router: str) -> str:
+    # Each deployed Hub serves one router. Never borrow another router's serial
+    # or use an APP-supplied serial to select an official network.
+    key = child_guard_router_alias(router)
+    if not key or key != child_guard_router_alias(primary_router_name()):
+        return ""
+    with ROUTER_DASHBOARD_LOCK:
+        dashboard = copy.deepcopy(ROUTER_DASHBOARD_CACHE)
+    dashboard_key = child_guard_router_alias(dashboard.get("router"))
+    # eWeb reports its generic hostname "Ruijie" on BE50. It is not a model
+    # identity; the independently verified serial remains the binding boundary.
+    if dashboard_key and dashboard_key not in {key, "ruijie", "router", "primary", "default"}:
+        return ""
+    details = dashboard.get("details") or {}
+    ap = details.get("ap") or {}
+    return str(ap.get("serialNumber") or "").strip()
+
+
+OFFICIAL_CHILD_GUARD = OfficialGuardCoordinator(
+    DATA_DIR, CHILD_GUARD_COMMANDS, _official_child_guard_identity,
+    lambda: notify_agent_commands_changed(),
+)
+OFFICIAL_CHILD_GUARD.start()
+
+
+def _child_guard_official_membership(action: str, payload: Dict[str, Any]):
+    router = clean_saved_value(payload.get("router") or request.args.get("router") or primary_router_name())
+    try:
+        result = OFFICIAL_CHILD_GUARD.submit(router, action, payload)
+    except OfficialGuardError as error:
+        return jsonify({"ok": False, "router": router, "errorCode": error.code,
+                        "error": str(error)}), 400 if error.code == "invalid_request" else 409
+    return jsonify(result), 202 if result.get("pending") else 200
+
+
+@app.route("/api/router/child-guard/official/auth", methods=["GET", "POST"])
+def api_child_guard_official_auth():
+    if not (check_app_token() if request.method == "POST" else check_read_token()):
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    body = request.get_json(silent=True) or {} if request.method == "POST" else {}
+    router = clean_saved_value(body.get("router") or request.args.get("router") or primary_router_name())
+    if request.method == "GET":
+        return jsonify(OFFICIAL_CHILD_GUARD.authorization_status(router))
+    account, password = str(body.get("account") or ""), str(body.get("password") or "")
+    if not account or not password or len(account) > 128 or len(password) > 256:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": "请填写官方账号和密码"}), 400
+    try:
+        return jsonify(OFFICIAL_CHILD_GUARD.connect(router, account, password))
+    except OfficialGuardError as error:
+        return jsonify({"ok": False, "errorCode": error.code, "error": str(error)}), 409
+
+
+def _child_guard_directory(router: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Hub 已知的受管控设备；空列表意味着「还没见过」，不是「没有设备」。"""
+    store = _usage_aggregate_store()
+    if store is None:
+        return []
+    try:
+        return store.guard_devices(_child_guard_router_key(router))
+    except Exception:  # pragma: no cover - defensive only
+        LOGGER.warning("child guard device cache read failed", exc_info=True)
+        return []
+
+
+_CHILD_GUARD_MACS_CACHE: Dict[str, Tuple[float, List[str]]] = {}
+_CHILD_GUARD_MACS_CACHE_LOCK = threading.RLock()
+
+
+def _child_guard_macs_for_uid(uid: str) -> List[str]:
+    """uid -> MACs：先查 SQLite，再查 60s 内存缓存，最后才问路由器。
+
+    路由器兜底只给「Hub 从未见过的设备」付这 2 秒，并且结果会立刻落盘，
+    所以一次冷启动之后同样的读取就不再阻塞。
+    """
+    key = _child_guard_router_key()
+    directory = _child_guard_directory(key)
+    for entry in directory:
+        if str(entry.get("uid") or "") == str(uid):
+            macs = [mac for mac in entry.get("macs") or [] if mac]
+            if macs:
+                return macs
+
+    now = time.monotonic()
+    with _CHILD_GUARD_MACS_CACHE_LOCK:
+        cached = _CHILD_GUARD_MACS_CACHE.get(uid)
+    if cached and now - cached[0] < 60.0:
+        return list(cached[1])
+
+    result = _child_guard_raw("get_users", timeout_seconds=2.0)
+    refreshed: Dict[str, Tuple[float, List[str]]] = {}
+    if result and isinstance(result.get("devices"), list):
+        for device in result["devices"]:
+            if not isinstance(device, dict):
+                continue
+            device_uid = str(device.get("uid") or "")
+            device_macs = device.get("macs")
+            if device_uid and isinstance(device_macs, list):
+                cleaned = [str(mac).strip().lower() for mac in device_macs if str(mac).strip()]
+                refreshed[device_uid] = (now, cleaned)
+        with _CHILD_GUARD_MACS_CACHE_LOCK:
+            _CHILD_GUARD_MACS_CACHE.clear()
+            _CHILD_GUARD_MACS_CACHE.update(refreshed)
+    with _CHILD_GUARD_MACS_CACHE_LOCK:
+        return list(_CHILD_GUARD_MACS_CACHE.get(uid, (0.0, []))[1])
+
+
+def _usage_aggregate_store():
+    """The Hub-side aggregate store, or None when usage collection is off.
+
+    Resolved against *this module* (not the Flask app) so it shares its cache
+    with the `install_usage_aggregate(hub)` call in ``hub_entry``.
+    """
+    try:
+        from usage_aggregate import resolve_store
+
+        return resolve_store(sys.modules[__name__])
+    except Exception:  # pragma: no cover - defensive only
+        LOGGER.warning("child guard usage report: aggregate store unavailable", exc_info=True)
+        return None
+
+
+def _child_guard_presence_by_mac(max_age_seconds: int = 1800) -> Optional[Dict[str, bool]]:
+    """设备此刻是否连着路由器：只用 Hub 已经收到的设备快照。
+
+    ``None`` = Hub 这边根本没有可信的在线状态（快照缺失或太久没更新），调用方
+    必须把它当 unknown 交给 App，而不是当「全部离线」。为了一次 ``online``
+    去问路由器正是「打开页面等分钟级」的根因。
+    """
+    state = load_json(DEVICES_FILE, {})
+    if not isinstance(state, dict):
+        return None
+    online = state.get("online")
+    if not isinstance(online, list):
+        return None
+    updated = time_to_epoch(state.get("updatedAt") or state.get("devicesUpdatedAt") or 0)
+    if not updated or time.time() - updated > max(1, max_age_seconds):
+        return None
+    presence: Dict[str, bool] = {}
+    for item in online:
+        if isinstance(item, dict):
+            mac = norm_mac(item.get("mac"))
+            if mac:
+                presence[mac] = True
+    for item in state.get("watched") or []:
+        if not isinstance(item, dict):
+            continue
+        mac = norm_mac(item.get("mac"))
+        if mac:
+            presence.setdefault(mac, bool(item.get("online")))
+    return presence or None
+
+
+def _child_guard_overview_payload(router: Optional[str] = None,
+                                  devices: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """一次 SQL 读取凑齐整台路由器的孩子上网概览；零路由器流量。"""
+    from usage_aggregate import build_guard_overview
+
+    key = _child_guard_router_key(router)
+    store = _usage_aggregate_store()
+    rows = devices if devices is not None else (
+        (store.guard_devices(key) if store is not None else [])
+    )
+    overview = build_guard_overview(store, router=key, devices=rows,
+                                    presence=_child_guard_presence_by_mac())
+    master = store.guard_master(key) if store is not None else None
+    if master is not None:
+        overview.update(master)
+        if not master["masterEnabled"]:
+            for device in overview.get("devices") or []:
+                if not device.get("blocked"):
+                    device.update(schedule="unrestricted", currentRange=None, blockedRange=None,
+                                  nextChangeAtEpoch=None, minutesToChange=None)
+    else:
+        overview["masterSupported"] = False
+        _child_guard_refresh_async(key, "get_master_state", {})
+    return overview
+
+
+def _child_guard_devices_enriched(result: Dict[str, Any], router: str) -> Dict[str, Any]:
+    """把 overview 的 per-device 字段并进 ``get_users`` 的设备列表。"""
+    devices = result.get("devices")
+    if not isinstance(devices, list) or not devices:
+        return result
+    overview = _child_guard_overview_payload(router, devices)
+    by_uid = {str(item.get("uid") or ""): item for item in overview.get("devices") or []}
+    merged: List[Dict[str, Any]] = []
+    for device in devices:
+        if not isinstance(device, dict):
+            merged.append(device)
+            continue
+        entry = by_uid.get(str(device.get("uid") or ""), {})
+        item = dict(device)
+        item.setdefault("macs", entry.get("macs") or [])
+        item["todayMinutes"] = int(entry.get("todayMinutes") or 0)
+        item["hasData"] = bool(entry.get("hasData"))
+        item["hasAttention"] = str(entry.get("attention") or {}).get("state") not in ("", "none", "unknown")
+        item["activeNow"] = bool(entry.get("activeNow"))
+        if entry.get("online") is not None:
+            item["online"] = bool(entry.get("online"))
+        item["attention"] = entry.get("attention") or {"state": "unknown", "lateNightMinutes": 0, "text": ""}
+        for field in ("currentRange", "blockedRange", "nextChangeAtEpoch", "minutesToChange"):
+            item[field] = entry.get(field)
+        item["planCount"] = int(entry.get("planCount") or 0)
+        item["schedule"] = str(entry.get("schedule") or "unknown")
+        item["lastSampleAt"] = int(entry.get("lastSampleAt") or 0)
+        item["updatedAt"] = int(entry.get("updatedAt") or 0)
+        item["stale"] = bool(entry.get("stale"))
+        merged.append(item)
+    result["devices"] = merged
+    result["generatedAt"] = int(overview.get("generatedAt") or 0)
+    result["lastSampleAt"] = int(overview.get("lastSampleAt") or 0)
+    result["stale"] = bool(overview.get("stale"))
+    return result
+
+
+@app.route("/api/router/child-guard/overview", methods=["GET"])
+def api_child_guard_overview():
+    """孩子上网设备总览：App 打开列表页唯一需要的一次请求。
+
+    以前 App 要为每台设备 fan-out ``plans`` + ``runtime`` + ``usage-report`` +
+    ``usage``，任何一个都可能把读取挂在路由器上。这里全部从 Hub 的分钟行和
+    ``child_guard_device`` 缓存里算，路由器一次都不问。
+    """
+    if not check_read_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    router = _child_guard_router()
+    payload = _child_guard_overview_payload(router)
+    payload.update({"ok": True, "router": router})
+    _child_guard_warm_plan_cache(router, payload)
+    return jsonify(payload)
+
+
+def _child_guard_warm_plan_cache(agent_router: str, overview: Dict[str, Any]) -> None:
+    """让总览自己把缺的计划快照补齐。
+
+    卡片那句「禁网中 · 2 小时 19 分钟后允许上网」要的是这台设备的计划列表，而
+    Hub 过去只有在用户点开设备页时才读过它 —— 于是列表上永远有几格停在「不知道」。
+    总览本来就是 20 秒一轮的纯本地读，顺手把「从没读过 / 超过 TTL 没读」的设备丢进
+    队列补一次：``_child_guard_refresh_async`` 自带 30 秒节流，路由器最多每台每
+    15 分钟被问一次。
+    """
+    store = _usage_aggregate_store()
+    if store is None:
+        return
+    key = _child_guard_router_key(agent_router)
+    now = time.time()
+    for row in overview.get("devices") or []:
+        uid = str(row.get("uid") or "") if isinstance(row, dict) else ""
+        if not uid:
+            continue
+        if store.guard_plan_snapshot(key, uid) is not None and \
+                now - store.guard_plans_updated_at(key, uid) < CHILD_GUARD_PLANS_TTL_SECONDS:
+            continue
+        _child_guard_refresh_async(agent_router, "get_plans", {"uid": uid})
+
+
+@app.route("/api/router/child-guard/devices/<uid>/usage-report", methods=["GET"])
+def api_child_guard_usage_report(uid: str):
+    """官方版式的「上网统计」：在线时间 + 小时柱状图 + 应用时长统计。
+
+    纯读 Hub 的 SQLite：打开页面绝不触发重新统计，也不等路由器。
+    ``source`` 说明数字从哪来 —— ``hub``（v3 分钟桶）、``hub-legacy``（升级之前
+    记的秒表）或 ``empty``（那一天什么都没记过，配 ``hasData`` false，App 显示
+    暂无数据而不是 0 分钟）。
+    """
+    if not check_read_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        normalized_uid = validate_child_guard_uid(uid)
+    except ChildGuardValidationError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+
+    from usage_aggregate import compose_device_report, default_keep_days
+
+    usage_keep_days = default_keep_days()
+
+    date = (request.args.get("date") or "").strip() or time.strftime("%Y-%m-%d")
+    if not _CHILD_GUARD_DATE_RE.fullmatch(date):
+        return jsonify({"ok": False, "errorCode": "invalid_request",
+                        "error": "date must be YYYY-MM-DD"}), 400
+    # The 最近N天 chart asks for a window; clamp to the retention window so one
+    # request can never scan more days than we actually keep.
+    try:
+        days = int(request.args.get("days") or "1")
+    except (TypeError, ValueError):
+        days = 1
+    days = max(1, min(days, max(1, usage_keep_days["minute"], usage_keep_days["hourly"])))
+    router = _child_guard_router({"router": request.args.get("router")})
+
+    # An explicit macs list is only for verification runs; the App always uses uid.
+    raw_macs = (request.args.get("macs") or "").strip()
+    if raw_macs:
+        macs = [item.strip().lower() for item in raw_macs.replace(";", ",").split(",") if item.strip()]
+    else:
+        macs = _child_guard_macs_for_uid(normalized_uid)
+    if not macs:
+        return jsonify({"ok": False, "router": router, "errorCode": "device_not_found",
+                        "error": "该设备不在管控名单中"}), 404
+
+    # 没有 live 回调：页面读取不参与统计，等路由器只会让用户看到迟到的数字。
+    payload = compose_device_report(
+        _usage_aggregate_store(), macs, date,
+        router=child_guard_router_alias(router) or "router", range_days=days,
+    )
+    payload.update({"ok": True, "uid": normalized_uid, "macs": macs, "router": router})
+    return jsonify(payload)
+
+
+@app.route("/api/router/child-guard/devices/<uid>/<action>", methods=["POST"])
+def api_child_guard_device_action(uid: str, action: str):
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    if action not in {"pause", "resume"}:
+        return jsonify({"ok": False, "errorCode": "unsupported_action", "error": "unsupported action"}), 404
+    try:
+        normalized_uid = validate_child_guard_uid(uid)
+    except ChildGuardValidationError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+    body = request.get_json(silent=True) or {}
+    operation = {"uid": normalized_uid, "router": body.get("router")}
+    if action == "pause" and body.get("untilEpoch") is not None:
+        operation["untilEpoch"] = max(0, to_int(body.get("untilEpoch"), 0))
+    return _child_guard_execute(f"{action}_device", operation)
+
+
+@app.route("/api/router/child-guard/devices/<uid>/pass", methods=["POST"])
+def api_child_guard_device_pass(uid: str):
+    """临时放行：走固件自己的 pause 通道（``child_guard_skip`` ipset + runat 自动撤销）。
+
+    以前想放行只能改计划或者禁网后手动恢复。时长换算必须发生在 Hub：中继在路由器上
+    算不出「今天还剩多久」，而固件对 pause 的截止时间有硬上限（明天零点），超了整条
+    命令会被直接拒收。
+    """
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        normalized_uid = validate_child_guard_uid(uid)
+        body = request.get_json(silent=True) or {}
+        until = clean_pass_until(body.get("preset"), int(time.time()))
+    except ValueError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+    return _child_guard_execute("set_device_pass", {
+        "uid": normalized_uid, "untilEpoch": until, "router": body.get("router")})
+
+
+@app.route("/api/router/child-guard/devices/candidates", methods=["GET"])
+def api_child_guard_devices_candidates():
+    """All LAN devices from the DHCP lease table, with guard status, for the
+    App's 'select devices to guard' page."""
+    if not check_read_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    return _child_guard_execute("list_devices")
+
+
+@app.route("/api/router/child-guard/devices", methods=["POST"])
+def api_child_guard_devices_collection():
+    """Add a device (by MAC) to child guarding."""
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    raw_macs = body.get("macs")
+    if not isinstance(raw_macs, list) or not raw_macs:
+        return jsonify({"ok": False, "errorCode": "invalid_request",
+                        "error": "macs must be a non-empty list"}), 400
+    macs = []
+    for raw in raw_macs[:16]:
+        mac = clean_saved_value(raw).lower()
+        if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", mac):
+            return jsonify({"ok": False, "errorCode": "invalid_request",
+                            "error": f"invalid mac: {mac}"}), 400
+        if mac not in macs:
+            macs.append(mac)
+    with _CHILD_GUARD_MACS_CACHE_LOCK:
+        _CHILD_GUARD_MACS_CACHE.clear()
+    operation = {"macs": macs, "deviceName": body.get("deviceName"),
+                 "deviceType": body.get("deviceType"),
+                 "manufacturer": body.get("manufacturer"),
+                 "router": body.get("router")}
+    # LabProbeApp manages the router's native child_guard membership. Official
+    # cloud synchronization is an explicit opt-in for clients that need it.
+    if request.args.get("sync") == "official":
+        return _child_guard_official_membership("add_device", operation)
+    return _child_guard_execute("add_device", operation)
+
+
+@app.route("/api/router/child-guard/devices/<uid>", methods=["DELETE"])
+def api_child_guard_device_delete(uid: str):
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        normalized_uid = validate_child_guard_uid(uid)
+    except ChildGuardValidationError as error:
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": str(error)}), 400
+    body = request.get_json(silent=True) or {}
+    with _CHILD_GUARD_MACS_CACHE_LOCK:
+        _CHILD_GUARD_MACS_CACHE.pop(normalized_uid, None)
+    macs = body.get("macs")
+    if macs is not None and (not isinstance(macs, list) or len(macs) > 16 or
+            any(not re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", str(mac)) for mac in macs)):
+        return jsonify({"ok": False, "errorCode": "invalid_request", "error": "设备 MAC 格式不正确"}), 400
+    if not macs:
+        store = _usage_aggregate_store()
+        cached = store.guard_device(_child_guard_router_key(_child_guard_router(body)), normalized_uid) if store else None
+        macs = cached.get("macs", []) if cached else []
+    operation = {"uid": normalized_uid, "macs": macs, "router": body.get("router")}
+    if request.args.get("sync") == "official":
+        return _child_guard_official_membership("remove_device", operation)
+    return _child_guard_execute("remove_device", operation)
+
+
+@app.route("/api/router/child-guard/commands", methods=["GET"])
+def api_router_child_guard_commands():
+    if not check_hook_token():
+        return jsonify({"ok": False, "error": "bad hook token"}), 401
+    router = CHILD_GUARD_COMMANDS.canonical_router(request.args.get("router") or primary_router_name())
+    limit = max(1, min(20, to_int(request.args.get("limit"), 10) or 10))
+    return jsonify({"ok": True, "commands": CHILD_GUARD_COMMANDS.take(router, limit),
+                    "serverEpoch": int(time.time())})
+
+
+@app.route("/api/router/child-guard/ack", methods=["POST"])
+def api_router_child_guard_ack():
+    if not check_hook_token():
+        return jsonify({"ok": False, "error": "bad hook token"}), 401
+    body = request.get_json(silent=True) or {}
+    router = CHILD_GUARD_COMMANDS.canonical_router(
+        request.args.get("router") or body.get("router") or primary_router_name())
+    count = CHILD_GUARD_COMMANDS.acknowledge(router, body.get("acks", []))
+    return jsonify({"ok": True, "acknowledged": count})
+
+
+#: 路由器 agent 出站推进来的 RDPI 库副本。
+RDPI_ROUTER_DB_FILE = DATA_DIR / "rdpi_router_db.json"
+#: agent 每 5 分钟推一次，写完 Hub 也立刻刷新这份副本；超过这个时长就是中继掉了或者
+#: 版本太旧 —— 卡片宁可说读不到，也不拿旧数据装作正常。
+RDPI_SNAPSHOT_MAX_AGE_SECONDS = 900
+#: 特征库写入只是路由器本地的一次文件操作，而命令在 5 秒一轮的状态循环里就被领走。
+RDPI_WRITE_WAIT_SECONDS = 15.0
+RDPI_COMMANDS = RouterCommandStore(DATA_DIR, "rdpi_commands.json", {"write_db"})
+
+
+@app.route("/api/router/rdpi/ingest", methods=["POST"])
+def api_router_rdpi_ingest():
+    """路由器 agent 把本机 `/usr/share/ndpi/db.default.json` 推上来。
+
+    以前是 Hub 用 paramiko **反向 SSH 进路由器**去 `cat` 这个文件，host 和端口还是
+    写死的默认值。路由器一重拨，公网 IP 和 SSH 端口全变，特征库当场读不到 ——
+    真机 2026-09-20 就是这样断的。agent 本来就跑在路由器上，走它自己发起的出站隧道。
+
+    `dbText` 是文件原文：顶层除了 `apps` 还有 `version`，合并时只回写 apps 会把它丢掉。
+    0.2.63 及更早的中继只推 `apps` —— 够算卡片数字，但不能拿来整库写回。
+    """
+    if not check_hook_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    db_text = str(body.get("dbText") or "")
+    apps = body.get("apps")
+    if db_text:
+        try:
+            parsed = json.loads(db_text)
+        except ValueError:
+            return jsonify({"ok": False, "error": "dbText is not valid JSON"}), 400
+        apps = parsed.get("apps") if isinstance(parsed, dict) else None
+    if not isinstance(apps, list) or not apps:
+        return jsonify({"ok": False, "error": "apps must be a non-empty list"}), 400
+    save_json(RDPI_ROUTER_DB_FILE, {
+        "apps": apps,
+        "dbText": db_text,
+        "router": str(body.get("router") or ""),
+        "fingerprint": to_int(body.get("fingerprint"), 0),
+        "readAtEpoch": to_int(body.get("readAtEpoch"), 0),
+        "receivedAt": int(time.time()),
+    })
+    return jsonify({"ok": True, "stored": len(apps), "verbatim": bool(db_text)}), 202
+
+
+@app.route("/api/router/rdpi/commands", methods=["GET"])
+def api_router_rdpi_commands():
+    if not check_hook_token():
+        return jsonify({"ok": False, "error": "bad hook token"}), 401
+    router = RDPI_COMMANDS.canonical_router(request.args.get("router") or primary_router_name())
+    limit = max(1, min(20, to_int(request.args.get("limit"), 10) or 10))
+    return jsonify({"ok": True, "commands": RDPI_COMMANDS.take(router, limit),
+                    "serverEpoch": int(time.time())})
+
+
+@app.route("/api/router/rdpi/ack", methods=["POST"])
+def api_router_rdpi_ack():
+    if not check_hook_token():
+        return jsonify({"ok": False, "error": "bad hook token"}), 401
+    body = request.get_json(silent=True) or {}
+    router = RDPI_COMMANDS.canonical_router(
+        request.args.get("router") or body.get("router") or primary_router_name())
+    return jsonify({"ok": True, "acknowledged": RDPI_COMMANDS.acknowledge(router, body.get("acks", []))})
+
+
+def _rdpi_router_snapshot() -> Optional[Dict[str, Any]]:
+    """agent 推上来的那份副本；过期或没有就回 None。"""
+    record = load_json(RDPI_ROUTER_DB_FILE, None)
+    if not isinstance(record, dict) or not isinstance(record.get("apps"), list):
+        return None
+    received = to_int(record.get("receivedAt"), 0)
+    if not received or time.time() - received > RDPI_SNAPSHOT_MAX_AGE_SECONDS:
+        return None
+    return record
+
+
+def _rdpi_remember_write(db_text: str, result: Dict[str, Any], previous: Dict[str, Any]) -> None:
+    """写入成功后马上把副本换成刚写进去的内容，卡片不用等下一轮推送。
+
+    指纹拿不到就沿用旧的那个：下次写入会被中继判成「副本过期」而拒绝，方向是安全的。
+    """
+    try:
+        apps = (json.loads(db_text) or {}).get("apps") or []
+    except ValueError:  # pragma: no cover - 写入前已经解析过一遍
+        return
+    now = int(time.time())
+    save_json(RDPI_ROUTER_DB_FILE, {
+        "apps": apps,
+        "dbText": db_text,
+        "router": previous.get("router") or primary_router_name(),
+        "fingerprint": to_int(result.get("fingerprint"), to_int(previous.get("fingerprint"), 0)),
+        "readAtEpoch": now,
+        "receivedAt": now,
+    })
+
+
+def _rdpi_apply(mutate: Callable[[Dict[str, Any]], Tuple[Optional[Dict[str, Any]], Dict[str, Any]]]):
+    """在 agent 推来的整库副本上做一遍纯合并，再把结果作为命令交回路由器落地。
+
+    Hub 不再自己连路由器：合并在这里，写文件、逐字节回读核对和 `rdpi_reinit` 热重载
+    都在中继（`labrelay/src/rdpi.rs`）。中继按指纹拒绝在旧副本上动笔。
+    """
+    snapshot = _rdpi_router_snapshot()
+    if snapshot is None:
+        return jsonify({"ok": False, "errorCode": "library_unavailable",
+                        "error": "还没拿到路由器当前的特征库副本，稍后再试一次"}), 409
+    db_text = str(snapshot.get("dbText") or "")
+    if not db_text:
+        return jsonify({"ok": False, "errorCode": "relay_too_old",
+                        "error": "路由器中继没有上报特征库原文，升级到 labrelay 0.2.64 后再试"}), 409
+    try:
+        db = json.loads(db_text)
+    except ValueError:
+        return jsonify({"ok": False, "errorCode": "library_unavailable",
+                        "error": "特征库副本不是合法 JSON，等下一轮同步再试"}), 409
+    merged, extra = mutate(db)
+    if merged is None:
+        return jsonify(extra)
+    # Every whole-library writer must enforce the same final safety boundary,
+    # including future mutators that do not call the curated merge helper.
+    from rdpi_signature_service import entry_budget_error
+    budget_error = entry_budget_error(merged.get("apps") or [])
+    if budget_error:
+        return jsonify({"ok": False, "errorCode": "entry_budget_exceeded", "error": budget_error}), 400
+    text = json.dumps(merged, ensure_ascii=False, indent=2)
+    command = RDPI_COMMANDS.enqueue(primary_router_name(), "write_db", {
+        "dbText": text,
+        "expectedFingerprint": to_int(snapshot.get("fingerprint"), 0),
+    })
+    notify_agent_commands_changed()
+    completed = RDPI_COMMANDS.wait(command["id"], timeout_seconds=RDPI_WRITE_WAIT_SECONDS)
+    result = dict(completed.result)
+    if completed.state == "done" and result.get("ok"):
+        _rdpi_remember_write(text, result, snapshot)
+        return jsonify({"ok": True, "message": str(result.get("message") or "已写入路由器并触发热重载"), **extra})
+    if completed.state in {"timeout", "delivered", "pending"}:
+        return jsonify({"ok": False, "pending": True, "commandId": command["id"], "errorCode": "router_timeout",
+                        "error": "路由器还在写特征库，稍后刷新看结果"}), 409
+    return jsonify({"ok": False, "errorCode": str(result.get("errorCode") or "agent_failed"),
+                    "error": completed.error or str(result.get("error") or "特征库写入失败")}), 409
+
+
+@app.route("/api/router/rdpi/signatures", methods=["GET"])
+def api_router_rdpi_signatures_get():
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    from rdpi_signature_service import summarize_rdpi_db
+    snapshot = _rdpi_router_snapshot()
+    if snapshot is None:
+        return jsonify({"ok": False, "errorCode": "library_unavailable",
+                        "error": "还没从路由器拿到特征库副本：中继在线的话等一轮同步，否则检查中继版本"}), 409
+    summary = summarize_rdpi_db({"apps": snapshot.get("apps") or []})
+    summary["source"] = "agent"
+    summary["readAtEpoch"] = to_int(snapshot.get("readAtEpoch"), 0)
+    return jsonify(summary)
+
+
+@app.route("/api/router/rdpi/signatures", methods=["POST"])
+def api_router_rdpi_signatures_post():
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    body = request.get_json(silent=True)
+    if not body:
+        return jsonify({"ok": False, "error": "missing or invalid JSON body"}), 400
+    from rdpi_signature_service import merge_signature_into_db
+    try:
+        return _rdpi_apply(lambda db: merge_signature_into_db(db, body))
+    except Exception as error:
+        return jsonify({"ok": False, "error": str(error)}), 400
+
+
+@app.route("/api/router/rdpi/signatures/<target>", methods=["DELETE"])
+def api_router_rdpi_signatures_delete(target: str):
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    from rdpi_signature_service import remove_signature_from_db
+    try:
+        return _rdpi_apply(lambda db: remove_signature_from_db(db, target))
+    except Exception as error:
+        return jsonify({"ok": False, "error": str(error)}), 400
+
+
+@app.route("/api/router/rdpi/signatures/bundle", methods=["POST"])
+def api_router_rdpi_signatures_bundle():
+    """把策划过的高频应用特征（微信视频号、抖音、快手、拼多多、京东、淘宝）并进官方条目。"""
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    from rdpi_signature_service import apply_curated_extensions
+    try:
+        return _rdpi_apply(apply_curated_extensions)
+    except Exception as error:
+        return jsonify({"ok": False, "error": str(error)}), 500
+
+
+@app.route("/api/router/rdpi/signatures/haokan", methods=["POST"])
+def api_router_rdpi_signatures_haokan():
+    """Install one reviewed HaoKan rule within the BE72 engine's entry cap."""
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    from rdpi_signature_service import merge_haokan_with_one_empty_slot
+    try:
+        return _rdpi_apply(merge_haokan_with_one_empty_slot)
+    except ValueError as error:
+        return jsonify({"ok": False, "error": str(error)}), 400
+
+
+@app.route("/api/router/child-guard/ip6-audit/sync", methods=["POST"])
+def api_child_guard_ip6_audit_sync():
+    """路由器上的 `child_guard_ip6_block` 由中继自己重建，Hub 不再连进路由器。
+
+    显式传 `macs` 不再单独采纳：设备写操作先落 UCI，中继再从 UCI 取全集，比按调用方
+    临时给的列表补更不容易漏。
+    """
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    return _child_guard_execute(
+        "ip6_audit_sync", {"router": body.get("router")},
+        enrich=lambda result, router: {
+            **result,
+            "syncedMacs": result.get("activeMembers") or [],
+            "message": f"IPv6 降级审计已生效，共同步 {result.get('count') or 0} 台受守护设备",
+        })
+
+
+@app.route("/api/router/child-guard/ip6-audit/status", methods=["GET"])
+def api_child_guard_ip6_audit_status():
+    """`child_guard_ip6_block` 的成员 —— 路由器本地问 ipset。"""
+    if not check_read_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    return _child_guard_execute("ip6_audit_status", {"router": request.args.get("router")})
+
+
 
 
 
@@ -2917,6 +4392,8 @@ def api_router_dashboard_push():
             resolved_operator = _operator_for_dashboard_ip(hub_exit_ipv4)
     else:
         _schedule_dashboard_operator_probe()
+    agent_telemetry: Optional[Dict[str, Any]] = None
+    agent_telemetry_epoch_ms = 0
     with ROUTER_DASHBOARD_LOCK:
         ROUTER_DASHBOARD_CACHE["router"] = router_name
         ROUTER_DASHBOARD_CACHE["receivedAt"] = now_str()
@@ -2926,6 +4403,8 @@ def api_router_dashboard_push():
             ROUTER_DASHBOARD_CACHE["telemetry"] = telemetry
             ROUTER_DASHBOARD_CACHE["telemetryAt"] = now_str()
             ROUTER_DASHBOARD_CACHE["telemetryEpoch"] = _dashboard_epoch(payload.get("telemetryEpoch")) or now_epoch
+            agent_telemetry = telemetry
+            agent_telemetry_epoch_ms = int(ROUTER_DASHBOARD_CACHE["telemetryEpoch"] * 1000)
         details = payload.get("details")
         if isinstance(details, dict):
             existing_details = ROUTER_DASHBOARD_CACHE.get("details") if isinstance(ROUTER_DASHBOARD_CACHE.get("details"), dict) else {}
@@ -2962,6 +4441,16 @@ def api_router_dashboard_push():
         credentials_refresh_nonce = ROUTER_CREDENTIALS_REFRESH_NONCE
     _persist_router_dashboard_if_due()
     MQTT_PUBLISHER.publish_dashboard(public)
+    if agent_telemetry is not None:
+        # EG 线（BE50 那类）的 eWeb WS 采样接口和 BE72 不是一套，hub 连不上去，
+        # App 就永远停在「等待首帧」。agent 的 dashboard 推送是它唯一的实时源。
+        # 引擎自己会在 eWeb 采样还新鲜时让路，所以这里无条件调用即可。
+        engine = globals().get("ROUTER_REALTIME")
+        if engine is not None and hasattr(engine, "accept_agent_telemetry"):
+            try:
+                engine.accept_agent_telemetry(agent_telemetry, agent_telemetry_epoch_ms)
+            except Exception as exc:
+                LOGGER.warning("agent telemetry realtime feed failed: %s", exc)
     return jsonify({
         "ok": True,
         "time": now_str(),
@@ -2970,14 +4459,12 @@ def api_router_dashboard_push():
     })
 
 
-@app.route("/api/router/dashboard", methods=["GET"])
 def api_router_dashboard():
     if not check_read_token():
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     return jsonify(_router_dashboard_public())
 
 
-@app.route("/api/router/dashboard/refresh", methods=["POST"])
 def api_router_dashboard_refresh():
     global ROUTER_DASHBOARD_REFRESH_NONCE
     if not check_app_token():
@@ -3053,6 +4540,12 @@ def labprobe_discovery():
         "name": hub_name(),
         "version": APP_VERSION,
         "advertiseUrl": advertise_url(),
+        # The relay discovers the Hub by probing an address it already knows, so it
+        # cannot learn its own channel from advertiseUrl alone (that defaults to
+        # loopback). basePath lets it compose /r/<routerId> itself; it is empty for a
+        # single-router Hub, which is why this changes nothing today.
+        "routerId": workspace_router_id(),
+        "basePath": "/r/%s" % gateway_router_id() if gateway_router_id() else "",
         "capabilities": ["snapshot", "revision", "incremental", "token_auth", "sqlite", "mqtt_revision", "router_dashboard", "router_credentials_ephemeral"],
         "mqtt": mqtt_client_config(include_secret=False),
     })
@@ -3096,6 +4589,17 @@ def api_sync_changes():
                 canonical_status = status_document()
             change["payload"] = canonical_status
     return jsonify({"ok": True, **result, "time": now_str()})
+
+
+@app.route("/api/hub/reachability", methods=["GET"])
+def api_hub_reachability():
+    """App 每次连上 Hub 后拉一次：家里该用哪个地址连回来。值变了才落盘。"""
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        return jsonify(hub_reachability())
+    except Exception as error:
+        return jsonify({"ok": False, "error": str(error)}), 500
 
 
 @app.route("/health", methods=["GET"])
@@ -3436,6 +4940,25 @@ def _portmap_router_name() -> str:
     )
 
 
+def _canonical_portmap_router(value: Any = "") -> str:
+    """Return the shared canonical identity for PortMap command/state traffic.
+
+    Legacy agents use the literal ``router`` while Hub stores the configured
+    primary name (for example ``BE72``).  Only those two aliases collapse; a
+    genuinely different router name remains distinct.
+    """
+    canonical = clean_saved_value(primary_router_name()) or _portmap_router_name()
+    candidate = clean_saved_value(value) or canonical or "router"
+    if candidate.casefold() == "router" or (
+        canonical and (
+            candidate.casefold() == canonical.casefold()
+            or _normalize_router_alias(candidate) == _normalize_router_alias(canonical)
+        )
+    ):
+        return canonical or "router"
+    return candidate
+
+
 def _portmap_rule_id(value: Any = None) -> str:
     raw = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(value or "").strip()).strip("-").lower()
     return raw[:48] or f"pm-{int(time.time())}-{secrets.token_hex(3)}"
@@ -3472,7 +4995,10 @@ def _portmap_time_epoch(value: Any) -> Optional[int]:
     if not raw:
         return None
     try:
-        return int(datetime.strptime(raw, "%Y-%m-%d %H:%M:%S").timestamp())
+        local = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=ZoneInfo("Asia/Shanghai")
+        )
+        return int(local.timestamp())
     except Exception:
         return None
 
@@ -3520,6 +5046,15 @@ def _clean_portmap_rule(payload: Dict[str, Any], existing: Optional[Dict[str, An
     if transport_protocol not in ["TCP", "UDP"]:
         raise ValueError("传输协议只能是 TCP 或 UDP")
 
+    target_type = clean_saved_value(src.get("targetType")).lower()
+    if not target_type:
+        legacy_target = clean_saved_value(src.get("targetIpv4") or src.get("targetIpv6")).strip("[]")
+        try:
+            target_type = "router_self" if legacy_target and ipaddress.ip_address(legacy_target).is_loopback else "manual"
+        except ValueError:
+            target_type = "manual"
+    if target_type not in ["router_self", "device", "manual"]:
+        raise ValueError("目标类型只能是路由器本机、内网设备或手动目标")
     target_mode = clean_saved_value(src.get("targetMode")).lower()
     target_ipv4 = clean_saved_value(src.get("targetIpv4"))
     target_ipv6 = clean_saved_value(src.get("targetIpv6")).strip("[]")
@@ -3530,6 +5065,8 @@ def _clean_portmap_rule(payload: Dict[str, Any], existing: Optional[Dict[str, An
         raise ValueError("目标 MAC 格式无效")
     if mode == "6to4":
         target_mode = "ipv4"
+        if target_type == "router_self":
+            target_ipv4 = "127.0.0.1"
         ip = ipaddress.ip_address(target_ipv4)
         if ip.version != 4 or not (ip.is_private or ip.is_loopback or ip.is_link_local):
             raise ValueError("6to4 目标必须是内网 IPv4")
@@ -3537,12 +5074,18 @@ def _clean_portmap_rule(payload: Dict[str, Any], existing: Optional[Dict[str, An
         target_ipv6_snapshot = ""
         target_suffix = ""
     else:
+        if target_type == "router_self":
+            target_mode = "ipv6_full"
+            target_ipv6 = "::1"
+            target_ipv6_snapshot = "::1"
+            target_suffix = ""
+            target_mac = ""
         if target_mode not in ["ipv6_full", "ipv6_suffix"]:
             target_mode = "ipv6_suffix"
         target_ipv4 = ""
         if target_mode == "ipv6_full":
             ip = ipaddress.ip_address(target_ipv6)
-            if ip.version != 6 or ip.is_link_local or ip.is_multicast or ip.is_loopback or ip.is_unspecified:
+            if ip.version != 6 or ip.is_link_local or ip.is_multicast or (ip.is_loopback and target_type != "router_self") or ip.is_unspecified:
                 raise ValueError("目标 IPv6 无效")
             target_ipv6 = str(ip)
             target_ipv6_snapshot = target_ipv6
@@ -3560,7 +5103,10 @@ def _clean_portmap_rule(payload: Dict[str, Any], existing: Optional[Dict[str, An
 
     max_connections = max(1, min(256, to_int(src.get("maxConnections"), 32) or 32))
     idle_timeout = max(30, min(3600, to_int(src.get("idleTimeoutSec"), 300) or 300))
-    expires_at = _portmap_epoch(src.get("expiresAt"))
+    raw_expires_at = src.get("expiresAt")
+    expires_at = _portmap_epoch(raw_expires_at)
+    if raw_expires_at not in [None, "", 0, "0"] and expires_at is None:
+        raise ValueError("expiresAt 必须是 Unix Epoch 秒、毫秒或 null")
     lease_seconds = _portmap_lease_seconds(src, old, expires_at)
     if expires_at is None:
         lease_seconds = 0
@@ -3571,6 +5117,7 @@ def _clean_portmap_rule(payload: Dict[str, Any], existing: Optional[Dict[str, An
         "enabled": bool(src.get("enabled", False)),
         "mode": mode,
         "listenPort": listen_port,
+        "targetType": target_type,
         "targetMode": target_mode,
         "targetIpv4": target_ipv4,
         "targetIpv6": target_ipv6,
@@ -3588,6 +5135,71 @@ def _clean_portmap_rule(payload: Dict[str, Any], existing: Optional[Dict[str, An
         "createdAt": old.get("createdAt") or now,
         "updatedAt": now,
     }
+
+
+def _portmap_firewall_service():
+    service = globals().get("PORTMAP_FIREWALL_SERVICE")
+    return service if service is not None else None
+
+
+def _portmap_firewall_status(rule: Dict[str, Any]) -> Dict[str, Any]:
+    if not bool(rule.get("enabled")):
+        return {"state": "not_required", "message": "", "owner": "labprobe-portmap"}
+    service = _portmap_firewall_service()
+    if service is None:
+        return {"state": "unavailable", "message": "端口映射防火墙服务未加载", "owner": "labprobe-portmap"}
+    return service.cached(clean_saved_value(rule.get("id")))
+
+
+def _require_portmap_firewall(rule: Dict[str, Any]) -> Dict[str, Any]:
+    service = _portmap_firewall_service()
+    if service is None:
+        # Compatibility for direct hub.py test/dev entrypoints. Production
+        # hub_entry installs the ownership service before accepting requests.
+        return {"state": "unavailable"}
+    result = service.ensure(rule)
+    if clean_saved_value(result.get("state")) != "ready":
+        raise RuntimeError(clean_saved_value(result.get("message")) or "端口映射入站规则未就绪")
+    return result
+
+
+def _remove_portmap_firewall(rule_id: str) -> None:
+    service = _portmap_firewall_service()
+    if service is not None:
+        service.remove(rule_id)
+
+
+def _mutate_portmap(rule_id: str, operation):
+    """Compensate PortMap desired/command/firewall state on mutation failure.
+
+    This lock is local to explicit PortMap writes. Agent status, Router realtime,
+    Devices realtime and WSS first-frame delivery never acquire it.
+    """
+    with PORTMAP_MUTATION_LOCK:
+        desired_before = copy.deepcopy(load_json(PORTMAP_RULES_FILE, {"revision": 0, "rules": []}))
+        commands_before = copy.deepcopy(load_json(PORTMAP_COMMANDS_FILE, {"commands": []}))
+        service = _portmap_firewall_service()
+        firewall_before = service.snapshot(rule_id) if service is not None else None
+        try:
+            return operation()
+        except Exception as error:
+            rollback_errors = []
+            if service is not None and firewall_before is not None:
+                try:
+                    service.restore(rule_id, firewall_before)
+                except Exception as rollback_error:
+                    rollback_errors.append(f"防火墙：{rollback_error}")
+            for label, path, value in (
+                ("期望规则", PORTMAP_RULES_FILE, desired_before),
+                ("命令队列", PORTMAP_COMMANDS_FILE, commands_before),
+            ):
+                try:
+                    save_json(path, copy.deepcopy(value))
+                except Exception as rollback_error:
+                    rollback_errors.append(f"{label}：{rollback_error}")
+            if rollback_errors:
+                raise RuntimeError(f"{error}；端口映射回滚失败：{'；'.join(rollback_errors)}") from error
+            raise
 
 
 def _load_portmap_rules_document() -> tuple[Dict[str, Any], bool]:
@@ -3649,24 +5261,55 @@ def _portmap_command_rule_id(action: str, payload: Dict[str, Any]) -> str:
     return clean_saved_value(payload.get("id"))
 
 
-def _queue_portmap_command(action: str, payload: Dict[str, Any], router: Optional[str] = None) -> Dict[str, Any]:
+def _reset_portmap_command_delivery(command: Dict[str, Any], payload: Dict[str, Any], now_epoch: int) -> None:
+    command["payload"] = payload
+    command["status"] = "pending"
+    command["attempts"] = 0
+    command["updatedAt"] = now_str()
+    command["updatedEpoch"] = now_epoch
+    for key in (
+        "deliveredAt", "deliveredEpoch", "finishedAt", "finishedEpoch",
+        "retryAt", "retryEpoch", "retryState", "timeout", "error",
+        "lastError", "result",
+    ):
+        command.pop(key, None)
+
+
+def _queue_portmap_command(
+    action: str,
+    payload: Dict[str, Any],
+    router: Optional[str] = None,
+    *,
+    reactivate: bool = False,
+) -> Dict[str, Any]:
     data = load_json(PORTMAP_COMMANDS_FILE, {"commands": []})
     commands = data.get("commands", []) if isinstance(data, dict) else []
     now_epoch = int(time.time())
     commands = [c for c in commands if isinstance(c, dict) and not (
         c.get("status") in ["done", "failed"] and now_epoch - to_int(c.get("finishedEpoch"), now_epoch) > 86400
     )][-500:]
-    target_router = router or _portmap_router_name()
+    target_router = _canonical_portmap_router(router)
     rule_id = _portmap_command_rule_id(action, payload)
     for existing in reversed(commands):
-        if existing.get("router") != target_router or existing.get("status") not in ["pending", "delivered"]:
+        if _canonical_portmap_router(existing.get("router")) != target_router:
             continue
         if existing.get("action") == action and _portmap_command_rule_id(action, existing.get("payload") or {}) == rule_id:
-            existing["payload"] = payload
-            existing["status"] = "pending"
-            existing["updatedAt"] = now_str()
-            save_json(PORTMAP_COMMANDS_FILE, {"commands": commands})
-            return existing
+            status = clean_saved_value(existing.get("status"))
+            if status in {"pending", "delivered"}:
+                if reactivate:
+                    _reset_portmap_command_delivery(existing, payload, now_epoch)
+                elif existing.get("payload") != payload:
+                    existing["payload"] = payload
+                    existing["updatedAt"] = now_str()
+                    existing["updatedEpoch"] = now_epoch
+                save_json(PORTMAP_COMMANDS_FILE, {"commands": commands})
+                return existing
+            if not reactivate and status in {"done", "failed"} and existing.get("payload") == payload:
+                # Reconciliation must not turn a terminal delivery into an
+                # endless sequence of fresh commands. A user action explicitly
+                # opts into a new command lifecycle with a new id below.
+                return existing
+            break
     command = {
         "id": f"cmd-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
         "router": target_router,
@@ -3688,7 +5331,7 @@ def _portmap_command_sync_states(router: str) -> Dict[str, str]:
     commands = data.get("commands", []) if isinstance(data, dict) else []
     states: Dict[str, str] = {}
     for command in reversed(commands if isinstance(commands, list) else []):
-        if not isinstance(command, dict) or command.get("router") != router:
+        if not isinstance(command, dict) or _canonical_portmap_router(command.get("router")) != _canonical_portmap_router(router):
             continue
         rule_id = _portmap_command_rule_id(clean_saved_value(command.get("action")), command.get("payload") or {})
         if not rule_id or rule_id in states:
@@ -3758,14 +5401,24 @@ def _append_portmap_history(status_payload: Dict[str, Any]) -> None:
 def api_portmaps():
     if request.method == "GET":
         if not check_read_token():
-            return jsonify({"ok": False, "error": "unauthorized"}), 401
+            return jsonify({"ok": False, "error": "未授权"}), 401
         document, rules_loaded = _load_portmap_rules_document()
         rules = document["rules"]
         router_status = load_json(PORTMAP_ROUTER_STATUS_FILE, {})
         runtime = _portmap_runtime_map(router_status)
         router = router_status.get("router", _portmap_router_name()) if isinstance(router_status, dict) else _portmap_router_name()
         sync_states = _portmap_command_sync_states(router)
-        rows = [{**r, "runtime": runtime.get(r.get("id"), {}), "syncState": sync_states.get(r.get("id"), "synced")} for r in rules]
+        rows = []
+        for rule in rules:
+            firewall = _portmap_firewall_status(rule)
+            rows.append({
+                **rule,
+                "runtime": runtime.get(rule.get("id"), {}),
+                "syncState": sync_states.get(rule.get("id"), "synced"),
+                "firewallState": firewall.get("state", ""),
+                "firewallMessage": firewall.get("message", ""),
+                "firewallOwner": firewall.get("owner", "labprobe-portmap"),
+            })
         received_epoch = to_int(router_status.get("receivedEpoch"), 0) if isinstance(router_status, dict) else 0
         agent_online = bool(received_epoch and time.time() - received_epoch <= 35)
         return jsonify({
@@ -3781,17 +5434,35 @@ def api_portmaps():
             "agentLastSeenAt": router_status.get("receivedAt", "") if isinstance(router_status, dict) else "",
         })
 
+    with PORTMAP_MUTATION_LOCK:
+        return _api_portmaps_create()
+
+
+def _api_portmaps_create():
     if not check_app_token():
-        return jsonify({"ok": False, "error": "unauthorized"}), 401
+        return jsonify({"ok": False, "error": "未授权"}), 401
     try:
         payload = request.get_json(silent=True) or {}
         rule = _clean_portmap_rule(payload)
         rows = _load_portmap_rules()
         _portmap_check_conflict(rows, rule)
-        rows.append(rule)
-        _save_portmap_rules(rows)
-        _queue_portmap_command("upsert", {"rule": rule})
-        add_event({"type": "portmap_created", "title": f"端口映射已创建：{rule['name']}", "name": rule["name"], "newValue": f"IPv6:{rule['listenPort']}"})
+        def create_operation():
+            if rule["enabled"]:
+                _require_portmap_firewall(rule)
+            rows.append(rule)
+            _save_portmap_rules(rows)
+            _queue_portmap_command("upsert", {"rule": rule}, reactivate=True)
+
+        _mutate_portmap(rule["id"], create_operation)
+        state = load_json(STATE_FILE, {})
+        nas_v6 = (
+            clean_saved_value(state.get("nas", {}).get("exitIpv6"))
+            or clean_saved_value(state.get("nas", {}).get("ipv6"))
+            or clean_saved_value(state.get("router", {}).get("wanIpv6"))
+            or clean_saved_value(state.get("router", {}).get("exitIpv6"))
+        )
+        endpoint_str = f"[{nas_v6}]:{rule['listenPort']}" if nas_v6 else f"IPv6:{rule['listenPort']}"
+        add_event({"type": "portmap_created", "title": f"端口映射已创建：{rule['name']}", "name": rule["name"], "newValue": endpoint_str})
         return jsonify({"ok": True, "rule": rule}), 201
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 400
@@ -3799,15 +5470,27 @@ def api_portmaps():
 
 @app.route("/api/portmaps/<rule_id>", methods=["PUT", "DELETE"])
 def api_portmap_item(rule_id: str):
+    with PORTMAP_MUTATION_LOCK:
+        return _api_portmap_item_locked(rule_id)
+
+
+def _api_portmap_item_locked(rule_id: str):
     if not check_app_token():
-        return jsonify({"ok": False, "error": "unauthorized"}), 401
+        return jsonify({"ok": False, "error": "未授权"}), 401
     rows = _load_portmap_rules()
     old = next((x for x in rows if x.get("id") == rule_id), None)
     if not old:
-        return jsonify({"ok": False, "error": "rule not found"}), 404
+        return jsonify({"ok": False, "error": "未找到端口映射规则"}), 404
     if request.method == "DELETE":
-        _save_portmap_rules([x for x in rows if x.get("id") != rule_id])
-        _queue_portmap_command("delete", {"id": rule_id})
+        def delete_operation():
+            _remove_portmap_firewall(rule_id)
+            _save_portmap_rules([x for x in rows if x.get("id") != rule_id])
+            _queue_portmap_command("delete", {"id": rule_id}, reactivate=True)
+
+        try:
+            _mutate_portmap(rule_id, delete_operation)
+        except Exception as error:
+            return jsonify({"ok": False, "error": str(error)}), 409
         add_event({"type": "portmap_deleted", "title": f"端口映射已删除：{old.get('name')}", "name": old.get("name"), "oldValue": str(old.get("listenPort"))})
         return jsonify({"ok": True, "deleted": True, "id": rule_id})
     try:
@@ -3815,9 +5498,17 @@ def api_portmap_item(rule_id: str):
         payload["id"] = rule_id
         rule = _clean_portmap_rule(payload, old)
         _portmap_check_conflict(rows, rule)
-        rows = [rule if x.get("id") == rule_id else x for x in rows]
-        _save_portmap_rules(rows)
-        _queue_portmap_command("upsert", {"rule": rule})
+        replacement = [rule if x.get("id") == rule_id else x for x in rows]
+
+        def update_operation():
+            if rule["enabled"]:
+                _require_portmap_firewall(rule)
+            else:
+                _remove_portmap_firewall(rule_id)
+            _save_portmap_rules(replacement)
+            _queue_portmap_command("upsert", {"rule": rule}, reactivate=True)
+
+        _mutate_portmap(rule_id, update_operation)
         return jsonify({"ok": True, "rule": rule})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 400
@@ -3825,14 +5516,19 @@ def api_portmap_item(rule_id: str):
 
 @app.route("/api/portmaps/<rule_id>/<action>", methods=["POST"])
 def api_portmap_action(rule_id: str, action: str):
+    with PORTMAP_MUTATION_LOCK:
+        return _api_portmap_action_locked(rule_id, action)
+
+
+def _api_portmap_action_locked(rule_id: str, action: str):
     if not check_app_token():
-        return jsonify({"ok": False, "error": "unauthorized"}), 401
+        return jsonify({"ok": False, "error": "未授权"}), 401
     if action not in ["start", "stop"]:
-        return jsonify({"ok": False, "error": "invalid action"}), 400
+        return jsonify({"ok": False, "error": "不支持的操作"}), 400
     rows = _load_portmap_rules()
     rule = next((x for x in rows if x.get("id") == rule_id), None)
     if not rule:
-        return jsonify({"ok": False, "error": "rule not found"}), 404
+        return jsonify({"ok": False, "error": "未找到端口映射规则"}), 404
     rule = dict(rule)
     rule["enabled"] = action == "start"
     if action == "start":
@@ -3847,9 +5543,24 @@ def api_portmap_action(rule_id: str, action: str):
                 return jsonify({"ok": False, "error": "旧规则缺少有效期时长，请编辑并重新选择有效期"}), 400
             rule["expiresAt"] = now_epoch + lease_seconds
     rule["updatedAt"] = now_str()
-    rows = [rule if x.get("id") == rule_id else x for x in rows]
-    _save_portmap_rules(rows)
-    _queue_portmap_command("upsert" if action == "start" else "stop", {"rule": rule} if action == "start" else {"id": rule_id})
+    replacement = [rule if x.get("id") == rule_id else x for x in rows]
+
+    def action_operation():
+        if action == "start":
+            _require_portmap_firewall(rule)
+        else:
+            _remove_portmap_firewall(rule_id)
+        _save_portmap_rules(replacement)
+        _queue_portmap_command(
+            "upsert" if action == "start" else "stop",
+            {"rule": rule} if action == "start" else {"id": rule_id},
+            reactivate=True,
+        )
+
+    try:
+        _mutate_portmap(rule_id, action_operation)
+    except Exception as error:
+        return jsonify({"ok": False, "error": str(error)}), 409
     return jsonify({"ok": True, "rule": rule, "action": action})
 
 
@@ -3868,7 +5579,7 @@ def api_portmap_history(rule_id: str):
 def api_router_portmap_commands():
     if not check_hook_token():
         return jsonify({"ok": False, "error": "bad hook token"}), 401
-    router = clean_saved_value(request.args.get("router")) or _portmap_router_name()
+    router = _canonical_portmap_router(request.args.get("router"))
     limit = max(1, min(50, to_int(request.args.get("limit"), 20) or 20))
     data = load_json(PORTMAP_COMMANDS_FILE, {"commands": []})
     commands = data.get("commands", []) if isinstance(data, dict) else []
@@ -3876,9 +5587,24 @@ def api_router_portmap_commands():
     selected = []
     changed = False
     for command in commands:
-        if not isinstance(command, dict) or command.get("router") != router:
+        if not isinstance(command, dict) or _canonical_portmap_router(command.get("router")) != router:
             continue
-        retry_due = command.get("status") == "delivered" and now_epoch - to_int(command.get("deliveredEpoch"), 0) >= 15 and to_int(command.get("attempts"), 0) < 5
+        attempts = to_int(command.get("attempts"), 0)
+        delivery_age = now_epoch - to_int(command.get("deliveredEpoch"), 0)
+        retry_due = command.get("status") == "delivered" and delivery_age >= 15 and attempts < 5
+        if command.get("status") == "delivered" and delivery_age >= 15 and attempts >= 5:
+            error = "delivery timeout after 5 attempts"
+            command.update({
+                "status": "failed",
+                "finishedAt": now_str(),
+                "finishedEpoch": now_epoch,
+                "retryState": "exhausted",
+                "timeout": True,
+                "error": error,
+                "result": {"ok": False, "errorCode": "delivery_timeout", "error": error},
+            })
+            changed = True
+            continue
         if command.get("status") == "pending" or retry_due:
             command["status"] = "delivered"
             command["deliveredAt"] = now_str()
@@ -3890,7 +5616,7 @@ def api_router_portmap_commands():
                 break
     if changed:
         save_json(PORTMAP_COMMANDS_FILE, {"commands": commands})
-    return jsonify({"ok": True, "commands": selected, "time": now_str()})
+    return jsonify({"ok": True, "commands": selected, "time": now_str(), "serverEpoch": now_epoch})
 
 
 @app.route("/api/router/portmaps/ack", methods=["POST"])
@@ -3898,19 +5624,30 @@ def api_router_portmap_ack():
     if not check_hook_token():
         return jsonify({"ok": False, "error": "bad hook token"}), 401
     payload = request.get_json(silent=True) or {}
+    router = _canonical_portmap_router(request.args.get("router") or payload.get("router"))
     acks = payload.get("acks", []) if isinstance(payload.get("acks"), list) else []
     data = load_json(PORTMAP_COMMANDS_FILE, {"commands": []})
     commands = data.get("commands", []) if isinstance(data, dict) else []
     ack_map = {clean_saved_value(x.get("id")): x for x in acks if isinstance(x, dict)}
     changed = 0
     for command in commands:
-        ack = ack_map.get(clean_saved_value(command.get("id")))
-        if not ack:
+        if not isinstance(command, dict) or _canonical_portmap_router(command.get("router")) != router:
             continue
-        command["status"] = "done" if bool(ack.get("ok")) else "failed"
+        ack = ack_map.get(clean_saved_value(command.get("id")))
+        if not ack or clean_saved_value(command.get("status")) not in {"pending", "delivered"}:
+            continue
+        ok = bool(ack.get("ok"))
+        command["status"] = "done" if ok else "failed"
         command["result"] = ack.get("result")
         command["finishedAt"] = now_str()
         command["finishedEpoch"] = int(time.time())
+        command["retryState"] = "completed" if ok else "agent_failed"
+        if ok:
+            command.pop("error", None)
+            command.pop("timeout", None)
+        else:
+            result = ack.get("result") if isinstance(ack.get("result"), dict) else {}
+            command["error"] = clean_saved_value(ack.get("error") or result.get("error")) or "agent reported failure"
         changed += 1
     if changed:
         save_json(PORTMAP_COMMANDS_FILE, {"commands": commands})
@@ -3922,7 +5659,7 @@ def api_router_portmap_status():
     if not check_hook_token():
         return jsonify({"ok": False, "error": "bad hook token"}), 401
     payload = request.get_json(silent=True) or {}
-    router = clean_saved_value(request.args.get("router")) or _portmap_router_name()
+    router = _canonical_portmap_router(request.args.get("router"))
     record = {
         "router": router,
         "receivedAt": now_str(),
@@ -3945,7 +5682,7 @@ def api_router_portmap_status():
         rid = clean_saved_value(local_rule.get("id") or (row.get("runtime") or {}).get("id"))
         if rid:
             local[rid] = local_rule
-    compare_keys = ["enabled", "mode", "listenPort", "targetMode", "targetIpv4", "targetIpv6", "targetIpv6Suffix", "targetMac", "targetPort", "transportProtocol", "expiresAt", "leaseSeconds", "maxConnections", "idleTimeoutSec"]
+    compare_keys = ["enabled", "mode", "listenPort", "targetType", "targetMode", "targetIpv4", "targetIpv6", "targetIpv6Suffix", "targetMac", "targetPort", "transportProtocol", "expiresAt", "leaseSeconds", "maxConnections", "idleTimeoutSec"]
     for rid, rule in desired.items():
         local_rule = local.get(rid)
         if not local_rule or any(local_rule.get(k) != rule.get(k) for k in compare_keys):
@@ -3956,7 +5693,7 @@ def api_router_portmap_status():
     else:
         LOGGER.warning("Port-map rules document unavailable; skip destructive router reconciliation")
 
-    return jsonify({"ok": True, "receivedAt": record["receivedAt"]})
+    return jsonify({"ok": True, "receivedAt": record["receivedAt"], "serverEpoch": record["receivedEpoch"]})
 
 
 @app.route("/api/status", methods=["GET"])
@@ -3985,16 +5722,12 @@ def build_magic_packet(mac: str) -> bytes:
     return b"\xff" * 6 + parts * 16
 
 
-@app.route("/api/wol", methods=["POST"])
-def api_wol():
-    if not check_app_token():
-        return jsonify({"ok": False, "error": "unauthorized"}), 401
-    payload = request.get_json(silent=True) or {}
-    mac = norm_mac(payload.get("mac"))
-    if not mac:
-        return jsonify({"ok": False, "error": "invalid mac"}), 400
-    port = to_int(payload.get("port"), 9) or 9
-    packet = build_magic_packet(mac)
+def send_wol(mac: str, port: int = 9) -> Dict[str, Any]:
+    """Send WOL for trusted callers after they have resolved and confirmed a device."""
+    normalized = norm_mac(mac)
+    if not normalized:
+        raise ValueError("invalid mac")
+    packet = build_magic_packet(normalized)
     targets = cfg_get("wol.broadcasts", []) or ["255.255.255.255"]
     if isinstance(targets, str):
         targets = [targets]
@@ -4005,18 +5738,32 @@ def api_wol():
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         sock.settimeout(1.5)
         for host in targets:
-            for p in [port, 9, 7]:
+            for target_port in [int(port), 9, 7]:
                 try:
-                    sock.sendto(packet, (str(host), int(p)))
+                    sock.sendto(packet, (str(host), target_port))
                     sent += 1
-                except Exception as e:
-                    errors.append(f"{host}:{p} {e}")
+                except Exception as exc:
+                    errors.append(f"{host}:{target_port} {exc}")
     finally:
         sock.close()
     if sent <= 0:
-        return jsonify({"ok": False, "error": "; ".join(errors[-3:]) or "send failed"}), 500
-    add_event({"type": "wol_sent", "title": "WOL 唤醒", "name": mac, "newValue": f"sent {sent}", "mac": mac})
-    return jsonify({"ok": True, "message": f"Hub 已发送 WOL · {sent} 个广播包", "mac": mac, "sent": sent, "time": now_str()})
+        raise OSError("; ".join(errors[-3:]) or "send failed")
+    add_event({"type": "wol_sent", "title": "WOL 唤醒", "name": normalized, "newValue": f"sent {sent}", "mac": normalized})
+    return {"ok": True, "message": f"Hub 已发送 WOL · {sent} 个广播包", "mac": normalized, "sent": sent, "time": now_str()}
+
+
+@app.route("/api/wol", methods=["POST"])
+def api_wol():
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    payload = request.get_json(silent=True) or {}
+    mac = norm_mac(payload.get("mac"))
+    if not mac:
+        return jsonify({"ok": False, "error": "invalid mac"}), 400
+    try:
+        return jsonify(send_wol(mac, to_int(payload.get("port"), 9) or 9))
+    except (ValueError, OSError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @app.route("/api/devices", methods=["GET"])
@@ -4042,6 +5789,90 @@ def api_devices():
         "onlineDeviceCount": devices.get("onlineDeviceCount", 0),
         "ipv6Hydrated": True,
         "ipv6NeighborCount": ipv6_neighbor_count,
+    })
+
+
+def gateway_router_id() -> str:
+    """The router ID assigned to this process by the multi-router gateway.
+
+    Empty means this is a plain single-router Hub, which is the case today and must
+    keep answering exactly as before.
+    """
+    return (os.environ.get("ROUTER_ID") or "").strip()
+
+
+def workspace_router_id() -> str:
+    """Which router this Hub speaks for.
+
+    Under the gateway the worker binds to loopback and `/api/routers` is answered by
+    the registry, so nothing else tells a client *who it reached*. Without this the
+    App can only compare router names, which is not an identity check.
+    """
+    return gateway_router_id() or "default"
+
+
+def _single_router_row() -> Dict[str, Any]:
+    """One workspace row for a Hub that serves exactly one router.
+
+    There is no ``site`` here: a single-router Hub has nowhere to declare it, and
+    an empty string beats an invented label because the App drops blanks.
+    """
+    dashboard = _router_dashboard_public()
+    devices = load_json(DEVICES_FILE, {})
+    if not isinstance(devices, dict):
+        devices = {}
+    details = dashboard.get("details") if isinstance(dashboard.get("details"), dict) else {}
+    ap = details.get("ap") if isinstance(details.get("ap"), dict) else {}
+    identity = details.get("identity") if isinstance(details.get("identity"), dict) else {}
+    online = bool(dashboard.get("online"))
+    row: Dict[str, Any] = {
+        "routerId": workspace_router_id(),
+        "name": primary_router_name() or clean_saved_value(dashboard.get("router")) or "默认路由器",
+        "site": "",
+        "model": clean_saved_value(ap.get("model") or identity.get("model")),
+        "platform": "reyee",
+        "online": online,
+        "agentOnline": online,
+        "basePath": "/r/%s" % gateway_router_id() if gateway_router_id() else "",
+        "updatedAt": devices.get("updatedAt") or dashboard.get("receivedAt") or "",
+    }
+    total = to_int(devices.get("total"), -1)
+    if isinstance(devices.get("online"), list):
+        # 总设备数用「在线 + 归档里最后已知的离线设备」自己算，和用户在设备列表里
+        # 数出来的台数是同一个口径；存储里的 total 只在算不出来时兜底。
+        #
+        # 为什么不信 total：这台路由的设备文档有两个写入者几秒一轮互相覆盖，
+        # 其中 labrelay_durable_snapshot 写的是 total=在线数（10），另一个干脆不写。
+        # 实测接口就在 25 和 10 之间抖 —— 那个 10 看着完全合理，没人会怀疑。
+        #
+        # 归档必须显式用 None 兜底再判空：load_json 读失败时返回的就是它的 default，
+        # 而 load_device_archive() 的 default 是 {} —— 一次 DATA_LOCK 超时会被读成
+        # 「归档里 0 台离线」，总数就从 25 悄悄掉成在线数。算不出干脆弱掉不报。
+        archive = load_json(DEVICE_ARCHIVE_FILE, None)
+        if isinstance(archive, dict):
+            online_rows = devices["online"]
+            total = len(online_rows) + len(archived_offline_devices(online_rows, archive))
+    online_count = to_int(devices.get("onlineDeviceCount"), -1)
+    if online_count < 0 and isinstance(dashboard.get("telemetry"), dict):
+        online_count = to_int(dashboard["telemetry"].get("onlineDeviceCount"), -1)
+    if online_count < 0 and isinstance(devices.get("online"), list):
+        online_count = len(devices["online"])
+    if total >= 0:
+        row["deviceCount"] = total
+    if online_count >= 0:
+        row["onlineDeviceCount"] = online_count
+    return row
+
+
+@app.route("/api/routers", methods=["GET"])
+def api_routers():
+    if not check_app_token():
+        return jsonify({"ok": False, "error": "未授权"}), 401
+    return jsonify({
+        "ok": True,
+        "defaultRouterId": workspace_router_id(),
+        "multiRouter": bool(gateway_router_id()),
+        "routers": [_single_router_row()],
     })
 
 
@@ -4206,8 +6037,25 @@ def normalize_device_events_for_daily(events: List[Dict[str, Any]]) -> List[Dict
         kept.append(e)
     return kept
 
+def event_beijing_day(value: Any) -> str:
+    """Normalize an event timestamp to the Hub's Beijing calendar date."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=BEIJING_TZ)
+        return parsed.astimezone(BEIJING_TZ).date().isoformat()
+    except (TypeError, ValueError):
+        return text[:10]
+
+
 def aggregate_daily(day: str) -> Dict[str, Any]:
-    events = normalize_device_events_for_daily([e for e in load_json(EVENTS_FILE, []) if not e.get("deleted") and event_timestamp(e).startswith(day)])
+    events = normalize_device_events_for_daily([
+        e for e in load_json(EVENTS_FILE, [])
+        if not e.get("deleted") and event_beijing_day(event_timestamp(e)) == str(day)
+    ])
     devices: Dict[str, Dict[str, Any]] = {}
     vpn_items: List[Dict[str, Any]] = []
     network_items: List[Dict[str, Any]] = []
@@ -4306,6 +6154,15 @@ def aggregate_daily(day: str) -> Dict[str, Any]:
         })
 
     note = get_daily_note(day)
+    try:
+        from assistant.storage import AIStore
+        ai_usage = AIStore(DB_PATH).usage_for_date(day)
+    except Exception:
+        # Daily records remain available before the optional AI tables exist.
+        ai_usage = {
+            "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
+            "total_tokens": 0, "unknown_usage_requests": 0,
+        }
     summary = {
         "deviceChanges": device_online_count + device_offline_count,
         "deviceOnline": device_online_count,
@@ -4318,11 +6175,11 @@ def aggregate_daily(day: str) -> Dict[str, Any]:
     }
     sections = {"devices": device_list, "vpn": vpn_items, "network": network_items, "ddns": ddns_items}
     sections = {k: v for k, v in sections.items() if v}
-    return {"date": day, "summary": summary, "sections": sections, "note": note}
+    return {"date": day, "summary": summary, "sections": sections, "note": note, "aiUsage": ai_usage}
 
 def recent_dates(days: int = 7) -> List[str]:
     from datetime import timedelta
-    today = date.today()
+    today = datetime.now(BEIJING_TZ).date()
     return [(today - timedelta(days=i)).isoformat() for i in range(days)]
 
 
@@ -4384,7 +6241,8 @@ def command_line() -> int:
             print(f"test-hub failed: {exc}", file=sys.stderr)
             return 1
 
-    LOGGER.info("Hub v%s starting architecture=%s listen=0.0.0.0:%s", APP_VERSION, platform.machine(), PORT)
+    bind_host = os.environ.get("HUB_BIND_HOST", "0.0.0.0")
+    LOGGER.info("Hub v%s starting architecture=%s listen=%s:%s", APP_VERSION, platform.machine(), bind_host, PORT)
     LOGGER.info("paths config=%s data=%s backups=%s logs=%s", CONFIG_PATH, DATA_DIR, BACKUPS_DIR, LOGS_DIR)
     LOGGER.info("database schema=%s status=%s revision=%s", STORE.status()["schemaVersion"], MIGRATION_RESULT.get("status"), STORE.status()["revision"])
     LOGGER.info("mqtt enabled=%s connected=%s public=%s", MQTT_PUBLISHER.enabled, MQTT_PUBLISHER.connected, bool(MQTT_PUBLIC_URL))
@@ -4393,7 +6251,9 @@ def command_line() -> int:
         LOGGER.warning("configuration: %s", warning)
     for error in report["errors"]:
         LOGGER.error("configuration: %s", error)
-    app.run(host="0.0.0.0", port=PORT)
+    # Flask 3 enables threaded serving by default. Keep it explicit because
+    # notification SSE and slow router diagnostics require concurrent requests.
+    app.run(host=bind_host, port=PORT, threaded=True)
     return 0
 
 
