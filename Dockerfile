@@ -114,9 +114,13 @@ RUN python -m py_compile \
     && mkdir -p /app/data /app/config /app/backups /app/logs /app/scripts /app/update-repository/agent \
     && chmod 755 /app/scripts/repair_storage.py /app/agent/install.sh
 
+# 产品级启动补丁与功能模块：镜像自带一份，容器启动时由 CMD 注入。
+# 部署方若在 compose 中挂载宿主 /patches，则覆盖此副本（便于本地改动）。
+COPY patches/ /patches/
+
 EXPOSE 58443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null || exit 1
 
-CMD ["python", "/app/hub_entry.py"]
+CMD ["sh", "-c", "python3 /patches/apply_tunnel.py; python3 /patches/apply.py; exec python /app/hub_entry.py"]
