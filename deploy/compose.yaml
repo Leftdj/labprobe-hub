@@ -1,0 +1,62 @@
+services:
+  labprobe-hub:
+    # 由 labprobe-hub-0.14.3-image.tar.gz 通过 docker load 导入。
+    image: labprobe-hub:0.14.3
+    container_name: labprobe-hub
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - python3 /patches/apply_tunnel.py; python3 /patches/apply.py; exec python /app/hub_entry.py
+    environment:
+      PORT: ${PORT:-58443}
+      TZ: ${TZ:-Asia/Shanghai}
+      HUB_NAME: ${HUB_NAME:-LabProbe Hub}
+      HUB_ADVERTISE_URL: ${HUB_ADVERTISE_URL:?请在 .env 填写 HUB_ADVERTISE_URL}
+      HUB_HOST_IPV4: ${HUB_HOST_IPV4:?请在 .env 填写 HUB_HOST_IPV4}
+      APP_TOKEN: ${APP_TOKEN:?请在 .env 填写 APP_TOKEN}
+      APP_TOKEN_PREVIOUS: ${APP_TOKEN_PREVIOUS:-}
+      HOOK_TOKEN: ${HOOK_TOKEN:?请在 .env 填写 HOOK_TOKEN}
+      ROUTER_EWEB_URL: ${ROUTER_EWEB_URL:?请在 .env 填写路由器管理地址}
+      ROUTER_USERNAME: ${ROUTER_USERNAME:-admin}
+      ROUTER_EWEB_PASSWORD: ${ROUTER_EWEB_PASSWORD:?请在 .env 填写路由器管理密码}
+      ROUTER_SESSION_TIME: "3600"
+      ROUTER_RPC_PRIMARY: "true"
+      ROUTER_DASHBOARD_POLL_SEC: "3"
+      ROUTER_DEVICE_POLL_SEC: "5"
+      CONFIG_PATH: /app/config/config.yaml
+      CONFIG_DIR: /app/config
+      DATA_DIR: /app/data
+      BACKUPS_DIR: /app/backups
+      LOGS_DIR: /app/logs
+      UPDATE_REPOSITORY_DIR: /app/update-repository
+      LABRELAY_RELEASE_VERSION: ${LABRELAY_RELEASE_VERSION:-0.2.79}
+      MQTT_PUBLIC_URL: ${MQTT_PUBLIC_URL:-}
+      MQTT_INTERNAL_HOST: 127.0.0.1
+      MQTT_INTERNAL_PORT: "1883"
+      MQTT_USERNAME: ${MQTT_USERNAME:-labprobe}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      MQTT_TOPIC_PREFIX: ${MQTT_TOPIC_PREFIX:-labprobe/hub}
+      # 路由器 Agent 自愈：默认关闭。开启需同时提供 SSH 凭据。
+      ROUTER_AGENT_SELFHEAL: ${ROUTER_AGENT_SELFHEAL:-off}
+      ROUTER_SSH_HOST: ${ROUTER_SSH_HOST:-}
+      ROUTER_SSH_PORT: ${ROUTER_SSH_PORT:-22}
+      ROUTER_SSH_USER: ${ROUTER_SSH_USER:-root}
+      ROUTER_SSH_PASSWORD: ${ROUTER_SSH_PASSWORD:-}
+      ROUTER_AGENT_HUB_URL: ${ROUTER_AGENT_HUB_URL:-}
+      AGENT_RELEASE_TAG: ${AGENT_RELEASE_TAG:-labrelay-v0.2.79}
+      LOG_LEVEL: INFO
+      LOG_RETENTION_DAYS: "14"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config
+      - ./backups:/app/backups
+      - ./logs:/app/logs
+      - ./update-repository:/app/update-repository
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${PORT}/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
