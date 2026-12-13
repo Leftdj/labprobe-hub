@@ -436,6 +436,39 @@ def main():
                     'install_router_admin_tunnel(hub)\n', 1)
                 entry.write_text(etext, encoding='utf-8')
                 print('PATCHED router-admin tunnel route')
+        # 网络详情聚合 / Wi-Fi 设置页 / Wi-Fi 体检：三个模块各自独立维护，
+        # 每次启动从 /patches 同步到 /app 并接线，保证升级只需替换单个文件，
+        # 不会因为镜像里留了旧副本而回退功能。
+        _anchor_after = 'install_router_admin_tunnel(hub)\n'
+        for _mod, _install in (
+            ('router_network_details.py', 'install_network_details'),
+            ('router_wifi_page.py', 'install_wifi_page'),
+            ('router_wifi_insight.py', 'install_wifi_insight'),
+        ):
+            _src = pathlib.Path('/patches/' + _mod)
+            if not _src.exists():
+                continue
+            shutil.copy2(_src, APP / _mod)
+            _entry = APP / 'hub_entry.py'
+            _etext = _entry.read_text(encoding='utf-8')
+            _call = _install + '(hub)\n'
+            if _call.strip() in _etext:
+                continue
+            _anchor = _anchor_after
+            if _anchor not in _etext:
+                _anchor = 'hub.ROUTER_DRIVER = router_driver\n'
+            if _anchor not in _etext:
+                _anchor = 'if __name__ == "__main__":\n'
+            if _anchor not in _etext:
+                print('SKIP ' + _mod + ': no install anchor')
+                continue
+            _etext = _etext.replace(
+                _anchor,
+                _anchor + 'from ' + _mod[:-3] + ' import ' + _install + '\n' + _call,
+                1)
+            _entry.write_text(_etext, encoding='utf-8')
+            _anchor_after = _call
+            print('PATCHED ' + _mod)
         routes_src = pathlib.Path('/patches/station_controls_routes.py')
         if routes_src.exists():
             import re as _re_station
@@ -456,14 +489,22 @@ def main():
                 print('PATCHED station-control routes')
         # 云端隧道接口自己持有 MACC 会话锁，不能再套 Hub 的全局数据锁：
         # records/stop 最长要等云端 25 秒，期间其他请求会撞 503「数据操作繁忙」，
-        # 表现为第一次关闭失败、第二次才成功。
-        bypass = [p for p in ('"/api/router/tunnel"', '"/api/router/channel-scan"') if p not in text]
-        if bypass:
-            old = '    "/api/router/rdpi",\n)'
-            if old in text:
-                new = '    "/api/router/rdpi",\n' + ''.join('    %s,\n' % p for p in bypass) + ')'
-                text = text.replace(old, new, 1)
-                print('PATCHED data lock bypass:', ', '.join(bypass))
+        # 表现为第一次关闭失败、第二次才成功。网络详情要直连路由器 SSH/RPC，
+        # 单次可能超过数据锁等待，同样需要放行。
+        # 按元组首行插入而不是替换末项：hub.py 的后缀列表会随其它补丁增长，
+        # 绑定具体末项会在列表变动后静默失效。
+        _prefixes = ('"/api/router/tunnel"', '"/api/router/channel-scan"',
+                     '"/api/router/network/details"')
+        _missing = [item for item in _prefixes if item not in text]
+        _tuple_anchor = 'DATA_LOCK_BYPASS_PREFIXES = (\n'
+        if _missing and _tuple_anchor in text:
+            text = text.replace(
+                _tuple_anchor,
+                _tuple_anchor + ''.join('    %s,\n' % item for item in _missing),
+                1)
+            print('PATCHED data lock bypass:', ', '.join(_missing))
+        elif _missing:
+            print('WARN data lock bypass anchor missing')
         additions = ''
         for marker, routes in BLOCKS:
             if marker in text:
