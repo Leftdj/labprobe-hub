@@ -51,7 +51,21 @@ HOOK_TOKEN=请改为另一条长随机令牌_用于路由器Relay上报
 # MQTT 配置（按需）
 MQTT_USERNAME=labprobe
 MQTT_PASSWORD=请设置强随机密码
+
+# 路由器 SSH（可选，按需开启）
+# 仅下列功能需要，不填则这些功能显示「该 Hub 未配置路由器 SSH」，其余功能不受影响：
+#   · Wi-Fi 设置页读取真实密码（固件 RPC 返回的是过期值）
+#   · Wi-Fi 定时开关的 uci 写入
+#   · 分口流量采集的 SSH 直读
+# 凭据不会写入镜像，只通过环境变量传入；未配置时不会猜测地址或使用内置密码。
+ROUTER_SSH_HOST=
+ROUTER_SSH_PORT=22
+ROUTER_SSH_USER=root
+ROUTER_SSH_PASSWORD=
 ```
+
+> 环境变量必须同时出现在 `.env` 和 `docker-compose.*.yml` 的 `environment` 块才会传入容器。
+> 本仓库的两个 compose 模板已经转发了上面这些变量，按模板部署即可生效。
 
 #### (3) 启动容器服务
 - **模式 A：Host 网络模式（强烈推荐，适合局域网内部署，支持局域网广播 WOL）**：
