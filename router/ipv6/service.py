@@ -6,7 +6,13 @@ from typing import Any, Dict, List
 
 from router_rpc import RouterRpcError
 
-from .mapper import map_clients, map_config, map_status, merge_config
+from .mapper import (
+    fill_missing_interfaces,
+    map_clients,
+    map_config,
+    map_status,
+    merge_config,
+)
 from .models import Dhcpv6Client, Ipv6Config, Ipv6Status, Ipv6ValidationError
 
 
@@ -15,7 +21,16 @@ class Ipv6Service:
         self.client = client
 
     def status(self) -> Ipv6Status:
-        return map_status(self.client.rpc("devSta.get", "ipinfo6"))
+        raw = self.client.rpc("devSta.get", "ipinfo6")
+        status = map_status(raw)
+        # 固件对没有 IPv6 的口完全不返回键；用 port_status 的 WAN 口列表补齐，
+        # 让 App 能对每个口显示「未获取」，而不是少一张卡片。
+        try:
+            ports = self.client.rpc("devSta.get", "port_status")
+            status = fill_missing_interfaces(status, ports)
+        except Exception:
+            pass
+        return status
 
     def config(self) -> Ipv6Config:
         return map_config(self._read_full_config())

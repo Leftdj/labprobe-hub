@@ -1,4 +1,4 @@
-# patches/ 新增模块说明（网络详情 · Wi-Fi 设置 · Wi-Fi 体检）
+# patches/ 模块同步说明（网络详情 · Wi-Fi 设置 · 体检 · 系统工具 · IPv6 · uci 无线）
 
 这三个模块原先只存在于开发环境的 `/patches` 目录，仓库里没有，
 因此从仓库构建出的镜像是**缺页**的：网络详情、Wi-Fi 设置、Wi-Fi 体检三块
@@ -50,3 +50,35 @@
 - **`apply_tunnel.py` 的数据锁放行补两项**：`/api/router/system`
   （`system_tools_routes.py`，重启/定时任务要等路由器）与
   `/api/router/wireless/uci`（`apply.py`，uci 无线读写要落盘+回读）。
+
+## 第三批：A 级源码漂移对齐与脱敏
+
+以线上 be68 容器的 `/app` 为准，把 6 个唯一模块升级到线上版本：
+
+| 模块 | 变化 | 对应功能 |
+| --- | --- | --- |
+| `router/ipv6/mapper.py` | +98/−9，新增 `fill_missing_interfaces` / `map_interfaces` / `_iface_from` | 固件只返回已分配的 IPv6 接口，补齐缺失 WAN 口，App 才能显示"未获取" |
+| `router/ipv6/models.py` | +28/−1，新增 `Ipv6Interface` | 与 mapper 配套的数据模型 |
+| `router/ipv6/service.py` | +17/−2 | 服务层改用新 mapper |
+| `system_tools_routes.py` | +283/−58 | 系统事件日志、重试客户端、Wi-Fi 定时规则分组；`/app` 与 `patches/` 两份同步 |
+| `router_uci_wifi_write.py` | +44/−1，新增 `set_timer_ref` | Wi-Fi 定时开关引用计数；两份同步 |
+| `router_uci_wireless.py` | +17/−12 | uci 无线读写调整；两份同步 |
+
+`system_tools_routes.py` 同时纳入 `apply_tunnel.py` 的启动复制+接线列表
+（`install_system_tools`），插在 `install_wifi_insight(hub)` 之后、`if __name__`
+之前。线上 `hub_entry.py` 的对应接线是运维时手工写入的，仓库新装靠启动补丁注入。
+
+**脱敏**：线上 `router_uci_wireless.py` 硬编码了路由器 SSH 地址、端口、用户和密码，
+注释里还含密码片段；已全部改为读取 `ROUTER_SSH_HOST` / `ROUTER_SSH_PORT` /
+`ROUTER_SSH_USER` / `ROUTER_SSH_PASSWORD`，并新增 `ssh_credentials()` 统一入口，
+未配置时明确报"该 Hub 未配置路由器 SSH"，不猜测默认值。
+`router_uci_wifi_write.py` 改为调用同一函数，不再直接 import 凭据常量。
+注意这与 `beta_upgrade_routes._router_target()` 是两套配置，部署方需按实际环境
+配置 `ROUTER_SSH_*`；未配置时 uci 真密码读取与 Wi-Fi 定时开关会如实报未配置。
+
+CI 的 `compileall` 清单补入三个根模块，避免语法错误漏检。
+
+**be72 缺失模块**：be72 容器 `/app` 比 be68 少 7 个模块、`/patches` 少 15 个，
+但仓库分支已全部具备对应源码，其中 `router_agent_selfheal.py` 与
+`router_native_realtime.py` 还是比线上更新的版本。本轮未改动线上容器；
+从仓库新装不存在这些缺失。

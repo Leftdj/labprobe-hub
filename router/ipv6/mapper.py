@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, List, Mapping
 from .models import (
     Dhcpv6Client,
     Ipv6Config,
+    Ipv6Interface,
     Ipv6Status,
     Ipv6ValidationError,
     LanIpv6Config,
@@ -65,18 +66,106 @@ def split_dns(value: Any) -> List[str]:
     return result
 
 
-def map_status(raw: Any) -> Ipv6Status:
-    root = dict(raw) if isinstance(raw, Mapping) else {}
-    wan = _first_mapping(root.get("wan_v6") or root.get("wan6") or root)
-    proto = _text(wan.get("proto"))
-    address = _text(wan.get("ip6"))
-    return Ipv6Status(
+_IF_V6_KEY = re.compile(r"^(wan[0-9]{0,2})_v6$", re.I)
+
+
+def _iface_from(name: str, block: Mapping) -> Ipv6Interface:
+    proto = _text(block.get("proto"))
+    address = _text(block.get("ip6"))
+    return Ipv6Interface(
+        name=name,
         connected=bool(address and proto.lower() not in {"none", "disabled", "off"}),
         proto=proto,
         address=address,
-        prefix=_text(wan.get("prefix")),
-        gateway=_text(wan.get("gateway6")),
-        dns=split_dns(wan.get("dns6List")),
+        prefix=_text(block.get("prefix")),
+        gateway=_text(block.get("gateway6")),
+        dns=split_dns(block.get("dns6List")),
+    )
+
+
+def map_interfaces(raw: Any) -> List[Ipv6Interface]:
+    """把固件的 {ifname}_v6 键逐个映射成接口状态。
+
+    固件按实际 WAN 口名返回键：实测龙勃只返回 wan1_v6，主路由返回 wan_v6。
+    原实现只认 wan_v6/wan6，其它口一律读不到，界面因此显示「未获取 IPv6」。
+    """
+    root = dict(raw) if isinstance(raw, Mapping) else {}
+    rows = []
+    for key, value in root.items():
+        match = _IF_V6_KEY.match(str(key))
+        if not match or not isinstance(value, Mapping):
+            continue
+        rows.append(_iface_from(match.group(1).lower(), value))
+    rows.sort(key=lambda item: (item.name != "wan", item.name))
+    return rows
+
+
+def map_status(raw: Any) -> Ipv6Status:
+    interfaces = map_interfaces(raw)
+    if interfaces:
+        primary = next((item for item in interfaces if item.connected), interfaces[0])
+        return Ipv6Status(
+            connected=primary.connected,
+            proto=primary.proto,
+            address=primary.address,
+            prefix=primary.prefix,
+            gateway=primary.gateway,
+            dns=list(primary.dns),
+            interfaces=interfaces,
+        )
+    # 兼容旧固件：没有 *_v6 键时保留原取值方式
+    root = dict(raw) if isinstance(raw, Mapping) else {}
+    wan = _first_mapping(root.get("wan_v6") or root.get("wan6") or root)
+    iface = _iface_from(_text(wan.get("ifname")) or "wan", wan) if wan else Ipv6Interface()
+    return Ipv6Status(
+        connected=iface.connected,
+        proto=iface.proto,
+        address=iface.address,
+        prefix=iface.prefix,
+        gateway=iface.gateway,
+        dns=list(iface.dns),
+        interfaces=[iface] if (iface.address or iface.proto) else [],
+    )
+
+
+_WAN_PORT_NAME = re.compile(r"^wan([0-9]{0,2})$")
+
+
+def fill_missing_interfaces(status: Ipv6Status, port_status: Any) -> Ipv6Status:
+    """用 port_status 里的 WAN 口列表补齐 ipinfo6 未返回的接口。
+
+    ipinfo6 只为「已经有 IPv6」的口返回键（实测龙勃只给 wan1_v6），
+    没有 IPv6 的口直接消失。补上后 App 才能对每个口显示「未获取」，
+    而不是整张卡片不见。
+    """
+    root = dict(port_status) if isinstance(port_status, Mapping) else {}
+    rows = root.get("List") or root.get("list") or []
+    if not isinstance(rows, list):
+        return status
+    existing = {item.name for item in status.interfaces}
+    merged = list(status.interfaces)
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        match = _WAN_PORT_NAME.match(_text(row.get("name")).lower())
+        if not match:
+            continue
+        name = "wan" + (match.group(1) or "")
+        if name in existing:
+            continue
+        existing.add(name)
+        merged.append(Ipv6Interface(name=name, connected=False))
+    if len(merged) == len(status.interfaces):
+        return status
+    merged.sort(key=lambda item: (item.name != "wan", item.name))
+    return Ipv6Status(
+        connected=status.connected,
+        proto=status.proto,
+        address=status.address,
+        prefix=status.prefix,
+        gateway=status.gateway,
+        dns=list(status.dns),
+        interfaces=merged,
     )
 
 

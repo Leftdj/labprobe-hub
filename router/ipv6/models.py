@@ -14,7 +14,10 @@ class Ipv6ValidationError(ValueError):
 
 
 @dataclass(frozen=True)
-class Ipv6Status:
+class Ipv6Interface:
+    """单个 WAN 口的 IPv6 运行状态；名字取自固件键 {ifname}_v6。"""
+
+    name: str = ""
     connected: bool = False
     proto: str = ""
     address: str = ""
@@ -24,12 +27,36 @@ class Ipv6Status:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "name": self.name,
             "connected": self.connected,
             "proto": self.proto,
             "address": self.address,
             "prefix": self.prefix,
             "gateway": self.gateway,
             "dns": list(self.dns),
+        }
+
+
+@dataclass(frozen=True)
+class Ipv6Status:
+    connected: bool = False
+    proto: str = ""
+    address: str = ""
+    prefix: str = ""
+    gateway: str = ""
+    dns: List[str] = field(default_factory=list)
+    # 多 WAN：每个口一条。单 WAN 固件只有一条；App 需容忍空列表。
+    interfaces: List[Ipv6Interface] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "connected": self.connected,
+            "proto": self.proto,
+            "address": self.address,
+            "prefix": self.prefix,
+            "gateway": self.gateway,
+            "dns": list(self.dns),
+            "interfaces": [item.to_dict() for item in self.interfaces],
         }
 
 

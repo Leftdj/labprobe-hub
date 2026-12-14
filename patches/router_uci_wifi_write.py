@@ -18,10 +18,7 @@ import time
 
 import paramiko
 
-from router_uci_wireless import (
-    ROUTER_SSH_HOST, ROUTER_SSH_PASSWORD, ROUTER_SSH_PORT, ROUTER_SSH_USER,
-    UCI_WIRELESS_PATH,
-)
+from router_uci_wireless import UCI_WIRELESS_PATH, ssh_credentials
 
 UCI_CONFIG_DIR = "/tmp/etc/config"
 UCI_CONF_FILE = UCI_CONFIG_DIR + "/wireless"
@@ -43,8 +40,9 @@ class WifiWriteError(Exception):
 
 def _run(scripts, timeout=40):
     """在路由器上依次执行命令，返回 (stdout, stderr) 合并文本。"""
-    transport = paramiko.Transport((ROUTER_SSH_HOST, ROUTER_SSH_PORT))
-    transport.connect(username=ROUTER_SSH_USER, password=ROUTER_SSH_PASSWORD)
+    host, port, user, password = ssh_credentials()
+    transport = paramiko.Transport((host, port))
+    transport.connect(username=user, password=password)
     try:
         output = []
         for script in scripts:
@@ -136,7 +134,7 @@ def _validate(slot, ssid, key):
             raise WifiWriteError("密码长度需在 %d-%d 之间" % (MIN_KEY, MAX_KEY), 400)
 
 
-def set_ssid(slot, ssid, key=None, hidden=False, isolate=False, visitor=False):
+def set_ssid(slot, ssid, key=None, hidden=False, isolate=False, visitor=False, bandsel=None):
     """创建或修改一个 SSID。返回 {slot, ssid, backup, verified}。"""
     _validate(slot, ssid, key)
     state = _slot_state(slot)
@@ -160,6 +158,9 @@ def set_ssid(slot, ssid, key=None, hidden=False, isolate=False, visitor=False):
         # 避免「只是改了名称」把加密方式重置成开放网络。
         lines.append("set wireless.%s.isolate=%s" % (slot, "'1'" if isolate else "'0'"))
         lines.append("set wireless.%s.NoForwardingVISITOR=%s" % (slot, "'1'" if visitor else "'0'"))
+        # bandsel 只在显式传入时改（双频合一），没传就保持原值，避免误改频段合并状态。
+        if bandsel is not None:
+            lines.append("set wireless.%s.bandsel=%s" % (slot, "'1'" if bandsel else "'0'"))
         batch = "uci -c %s batch <<'UCIEOF'\n%s\ncommit wireless\nUCIEOF" % (
             UCI_CONFIG_DIR, "\n".join(lines))
         out = _run([batch], timeout=30)
@@ -205,3 +206,43 @@ def disable_ssid(slot):
     except Exception as exc:
         _restore(backup)
         raise WifiWriteError("停用失败，已回滚：%s" % exc, 500)
+
+
+def set_timer_ref(slot, enabled, tmngt_name):
+    """只改 SSID 的定时引用（tmMode / tmngtName），不整包回写无线配置。
+
+    为什么不用 devConfig.set wireless：那要求先整包读（本固件会排队到超时），
+    而这两个字段在 uci 里是独立 option，直接 batch set + commit 即可。
+    不触发 /sbin/wifi reload：定时只影响时间调度，不需要重启无线，
+    避免为了一个定时把全屋 Wi-Fi 闪断。写入后回读 uci 校验，不一致就回滚。
+    """
+    if not slot or not SLOT_RE.match(slot):
+        raise WifiWriteError("槽位名不合法", 400)
+    state = _slot_state(slot)
+    if not state.get("ssid") or state.get("ssid") == "down":
+        raise WifiWriteError("该槽位没有启用中的 Wi-Fi", 400)
+    mode = "def" if enabled else "all"
+    name = tmngt_name if enabled else "所有时段"
+    backup = _backup()
+    try:
+        batch = (
+            "uci -c %s batch <<'UCIEOF'\n"
+            "set wireless.%s.tmMode='%s'\n"
+            "set wireless.%s.tmngtName='%s'\n"
+            "commit wireless\n"
+            "UCIEOF" % (UCI_CONFIG_DIR, slot, mode, slot, name)
+        )
+        out = _run([batch], timeout=30)
+        if "uci: " in out and ("Entry not found" in out or "Invalid" in out):
+            raise WifiWriteError("写入失败：%s" % out.strip()[:160], 500)
+        after = _slot_state(slot)
+        if after.get("tmMode") != mode or after.get("tmngtName") != name:
+            raise WifiWriteError("回读不一致（%s / %s），已回滚"
+                                 % (after.get("tmMode"), after.get("tmngtName")), 500)
+        return {"slot": slot, "tmMode": mode, "tmngtName": name,
+                "backup": backup, "verified": True}
+    except Exception as exc:
+        _restore(backup)
+        if isinstance(exc, WifiWriteError):
+            raise
+        raise WifiWriteError("写入失败，已回滚：%s" % exc, 500)

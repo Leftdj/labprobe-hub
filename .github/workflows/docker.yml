@@ -27,7 +27,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pytest
-          python -m compileall -q hub.py hub_entry.py router router_core assistant
+          python -m compileall -q hub.py hub_entry.py router router_core assistant system_tools_routes.py router_uci_wifi_write.py router_uci_wireless.py
           python scripts/docker_preflight.py .
           python -m pytest -q
 

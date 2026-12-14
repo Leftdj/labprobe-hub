@@ -31,6 +31,35 @@ _LOCK = threading.Lock()
 _CLIENT = None
 
 
+class _RetryClient:
+    """给固件 RPC 加统一重试。
+
+    BE68 的 eWeb 只有一个很小的 HTTP 服务：500ms 实时轮询占着连接时，
+    另开一条连接读 devConfig 会被直接 reset（实测 RemoteDisconnected / read timeout）。
+    配置读写必须能等一等，否则「只读遥测正常、配置不通」会反复出现。
+    写入 payload 是幂等的整包 set，重试不会造成两套配置。
+    """
+
+    def __init__(self, inner, attempts=3):
+        self._inner = inner
+        self._attempts = attempts
+
+    def rpc(self, method, param=None, *args, **kwargs):
+        last = None
+        for index in range(self._attempts):
+            try:
+                return self._inner.rpc(method, param, *args, **kwargs)
+            except Exception as exc:  # noqa: BLE001 - 固件抛出的类型不统一
+                last = exc
+                if index + 1 >= self._attempts:
+                    break
+                time.sleep(0.9 + index * 0.9)
+        raise last
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 def _client():
     """复用 beta_upgrade_routes 的路由器目标配置（同一套加密凭据）。"""
     global _CLIENT
@@ -38,10 +67,12 @@ def _client():
         if _CLIENT is None:
             from beta_upgrade_routes import _router_target
             host, password, username = _router_target()
-            _CLIENT = ReyeeRpcClient(
+            # 固件在实时轮询同时处理配置读写很慢：实测单次 devConfig.get 可能 10s+，
+            # 8s 超时会被误判成「Hub 离线」。这里放宽到 20s，配合重试。
+            _CLIENT = _RetryClient(ReyeeRpcClient(
                 session_mgr=ReyeeSessionManager(host=host, password=password,
-                                                username=username, timeout=8.0)
-            )
+                                                username=username, timeout=20.0)
+            ))
         return _CLIENT
 
 
@@ -51,6 +82,30 @@ def _unauthorized():
 
 def _router_error(exc):
     return jsonify({"ok": False, "error": "router_error", "message": str(exc)}), 502
+
+
+def _gate_pause(paused):
+    """让 1s 实时轮询在配置读写期间让路（router_native_realtime.CONFIG_GATE）。
+
+    固件只有一个 Web 处理通道：轮询抢着跑时 devConfig.get 会一直排队到超时，
+    表现就是「状态读得到、配置改不了」。这里只在读写瞬间让路，读完立刻恢复。
+    """
+    try:
+        from router_native_realtime import CONFIG_GATE
+        if paused:
+            CONFIG_GATE.set()
+        else:
+            CONFIG_GATE.clear()
+    except Exception:
+        pass
+
+
+def _wireless_conf(cli):
+    _gate_pause(True)
+    try:
+        return cli.rpc("devConfig.get", "wireless")
+    finally:
+        _gate_pause(False)
 
 
 def _next_minute(hhmm: str) -> str:
@@ -77,8 +132,9 @@ def install_system_tools(hub):
                             "message": "固件未返回 LED 配置"}), 502
         led = str(data.get("led_all") or "").strip().lower()
         return jsonify({"ok": True, "data": {
-            "ledAll": led,            # on / off / restore（固件原始值）
-            "enabled": led != "off",  # restore 为固件默认，视为开启
+            "ledAll": led,  # restore / close 为固件枚举，on / off 是历史值
+            "enabled": led not in ("close", "off"),  # restore = 固件默认（开启）
+            "controlScope": "led_all",  # 固件只有总开关（devLed.list 恒为空）
         }})
 
     @hub.app.post("/api/router/system/led")
@@ -86,7 +142,9 @@ def install_system_tools(hub):
         if not hub.check_app_token():
             return _unauthorized()
         payload = request.get_json(silent=True) or {}
-        value = "on" if bool(payload.get("enabled", True)) else "off"
+        # 官方 eWeb 的枚举是 restore（固件默认/开启）与 close（关闭），
+        # 早期版本写 on/off 也能存下，但会与网页端显示不一致，这里统一成官方值。
+        value = "restore" if bool(payload.get("enabled", True)) else "close"
         try:
             current = _client().rpc("acConfig.get", "devLed")
             if not isinstance(current, dict) or not current:
@@ -99,11 +157,14 @@ def install_system_tools(hub):
             after = _client().rpc("acConfig.get", "devLed")
         except Exception as exc:
             return _router_error(exc)
-        if str(after.get("led_all") or "").strip().lower() != value:
+        after_value = str(after.get("led_all") or "").strip().lower()
+        accepted = {"restore", "on"} if value == "restore" else {"close", "off"}
+        if after_value not in accepted:
             return jsonify({"ok": False, "error": "verify_failed",
-                            "message": "写入后回读不一致"}), 502
-        return jsonify({"ok": True, "data": {"ledAll": value, "enabled": value != "off"}})
-
+                            "message": "写入后回读不一致（固件当前值：%s）" % after_value}), 502
+        _log_event("led", {"ledAll": after_value, "enabled": value == "restore"})
+        return jsonify({"ok": True, "data": {"ledAll": after_value,
+                                             "enabled": value == "restore"}})
     # ---------- 定时重启 ----------
     @hub.app.get("/api/router/system/schedule-reboot")
     def api_sched_get():
@@ -165,6 +226,11 @@ def install_system_tools(hub):
                             "message": "写入后回读不一致"}), 502
         after_map = after.get("time") if isinstance(after.get("time"), dict) else {}
         after_days = [d for d in DAYS if after_map.get(d)]
+        _log_event("schedule_reboot", {
+            "enabled": str(after.get("enable") or "0") == "1",
+            "days": after_days,
+            "time": time_str,
+        })
         return jsonify({"ok": True, "data": {
             "enabled": str(after.get("enable") or "0") == "1",
             "days": after_days,
@@ -182,6 +248,7 @@ def install_system_tools(hub):
         except Exception as exc:
             return jsonify({"ok": False, "error": "reboot_failed",
                             "message": str(exc)}), 502
+        _log_event("reboot", {"source": "app_immediate"})
         return jsonify({"ok": True, "data": {
             "state": "rebooting",
             "message": "重启指令已下发，设备将在数秒后重启，期间会短暂断网",
@@ -212,6 +279,106 @@ def install_system_tools(hub):
                 start, end = str(first[0][0] or ""), str(first[0][1] or "")
         return days, start, end
 
+    def _normalize_segments(raw):
+        """把固件 time[day] 的 [[start,end],…] 变成干净的 [(HH:MM, HH:MM)]。"""
+        out = []
+        for seg in (raw or []):
+            if isinstance(seg, (list, tuple)) and len(seg) >= 2:
+                start, end = str(seg[0] or "").strip(), str(seg[1] or "").strip()
+                if start and end:
+                    out.append((start, end))
+        return out
+
+    def _group_windows(time_map):
+        """{day: [[s,e],…]} -> [{days:[…], segments:[[s,e],…]}]。
+
+        段集合完全相同的星期合并成一条，原样呈现固件内容，不做四舍五入式「取第一段」。
+        """
+        if not isinstance(time_map, dict):
+            return []
+        buckets = {}
+        for day in DAYS:
+            segments = _normalize_segments(time_map.get(day))
+            if not segments:
+                continue
+            key = tuple(segments)
+            buckets.setdefault(key, []).append(day)
+        windows = []
+        for segments, days in buckets.items():
+            windows.append({"days": days,
+                            "segments": [list(s) for s in segments]})
+        windows.sort(key=lambda w: (DAYS.index(w["days"][0]), w["segments"][0][0]))
+        return windows
+
+    def _next_day(day):
+        return DAYS[(DAYS.index(day) + 1) % len(DAYS)]
+
+    def _build_time_map(windows):
+        """[{days, segments}] -> (time_map, split_notes)。
+
+        跨午夜（end <= start）固件不接受单段跨天，拆成当日 [start,23:59]
+        与次日 [00:00,end] 两段，并把拆分结果回报给 App，避免「看起来一段、实际两段」。
+        """
+        time_map = {}
+        splits = []
+        for window in windows:
+            days = [d for d in DAYS if d in (window.get("days") or [])]
+            segments = _normalize_segments(window.get("segments") or [])
+            for day in days:
+                bucket = time_map.setdefault(day, [])
+                for start, end in segments:
+                    if end <= start:
+                        bucket.append([start, "23:59"])
+                        nxt = time_map.setdefault(_next_day(day), [])
+                        nxt.append(["00:00", end])
+                        splits.append({"day": day, "from": start, "to": end,
+                                       "split": [[start, "23:59"], ["00:00", end]],
+                                       "secondDay": _next_day(day)})
+                    else:
+                        if [start, end] not in bucket:
+                            bucket.append([start, end])
+        return time_map, splits
+
+    # ---------- 事件日志（只记录本系统真实下发/观测到的事件） ----------
+    _EVENT_PATH = "/app/data/system_tool_events.json"
+    _EVENT_LOCK = threading.Lock()
+
+    def _log_event(kind, detail):
+        """kind: led / wifi_timer / schedule_reboot / reboot。最大保留 200 条。"""
+        with _EVENT_LOCK:
+            try:
+                with open(_EVENT_PATH, "r", encoding="utf-8") as fh:
+                    items = json.load(fh)
+                if not isinstance(items, list):
+                    items = []
+            except (OSError, ValueError):
+                items = []
+            items.append({"at": int(time.time()), "kind": kind, "detail": detail})
+            items = items[-200:]
+            try:
+                with open(_EVENT_PATH, "w", encoding="utf-8") as fh:
+                    json.dump(items, fh, ensure_ascii=False)
+            except OSError:
+                pass
+
+    @hub.app.get("/api/router/system/events")
+    def api_system_events():
+        if not hub.check_app_token():
+            return _unauthorized()
+        try:
+            with open(_EVENT_PATH, "r", encoding="utf-8") as fh:
+                items = json.load(fh)
+        except (OSError, ValueError):
+            items = []
+        if not isinstance(items, list):
+            items = []
+        limit = request.args.get("limit", "40")
+        try:
+            limit_n = max(1, min(200, int(limit)))
+        except ValueError:
+            limit_n = 40
+        return jsonify({"ok": True, "data": {"events": items[-limit_n:][::-1]}})
+
     def _backup_wireless(conf):
         try:
             with open("/tmp/wireless_backup.json", "w", encoding="utf-8") as fh:
@@ -232,16 +399,35 @@ def install_system_tools(hub):
     def api_wifi_timer_get():
         if not hub.check_app_token():
             return _unauthorized()
-        cli = _client()
+        # 不再调 devConfig.get wireless：该接口在本固件上会被后端排队到超时
+        # （实测 20s 不回），而 uci 里就存着 tmMode / tmngtName，SSH 读只要 0.3s。
         try:
-            conf = cli.rpc("devConfig.get", "wireless")
-            groups = cli.rpc("acConfig.get", "tmngt") or {}
+            from router_uci_wireless import wireless_slots
+            slots = (wireless_slots() or {}).get("slots") or []
+            groups = _client().rpc("acConfig.get", "tmngt") or {}
         except Exception as exc:
             return _router_error(exc)
-        ssid_list = conf.get("ssidList") if isinstance(conf, dict) else None
-        if not isinstance(ssid_list, list) or not ssid_list:
+        ssid_list = []
+        seen_wlan = set()
+        for slot in slots:
+            if not slot.get("inUse"):
+                continue
+            # uci 里同一 wlan_id 可能挂在多个槽位（ra0 + 中继），App 以 wlanId 为键，
+            # 这里按 wlanId 去重，保留第一个。
+            wlan_key = str(slot.get("wlanId") or slot.get("slot") or "")
+            if wlan_key in seen_wlan:
+                continue
+            seen_wlan.add(wlan_key)
+            ssid_list.append({
+                "wlanId": str(slot.get("wlanId") or ""),
+                "ssidName": str(slot.get("ssid") or ""),
+                "guest": bool(slot.get("visitor")),
+                "tmMode": str(slot.get("tmMode") or "all"),
+                "tmValue": {"tmngtName": str(slot.get("tmngtName") or "")},
+            })
+        if not ssid_list:
             return jsonify({"ok": False, "error": "not_supported",
-                            "message": "固件未返回无线配置"}), 502
+                            "message": "uci 未返回已启用的 SSID"}), 502
         group_map = {}
         for entry in (groups.get("list") or []):
             if isinstance(entry, dict) and entry.get("tmngtName"):
@@ -254,7 +440,8 @@ def install_system_tools(hub):
             group_name = str(tm_value.get("tmngtName") or "")
             tm_mode = str(ssid.get("tmMode") or "all")
             entry = group_map.get(group_name)
-            days, start, end = _parse_group_time((entry or {}).get("time") or {})
+            time_map = (entry or {}).get("time") or {}
+            days, start, end = _parse_group_time(time_map)
             items.append({
                 "wlanId": str(ssid.get("wlanId") or ""),
                 "ssidName": str(ssid.get("ssidName") or ""),
@@ -264,6 +451,9 @@ def install_system_tools(hub):
                 "days": days,
                 "start": start,
                 "end": end,
+                # 固件 time[day] 是「一天多段」的数组，原样分组返回，
+                # App 不再只能看到第一段（旧版这里丢掉了同一天的多段窗口）。
+                "windows": _group_windows(time_map),
             })
         return jsonify({"ok": True, "data": {"ssids": items}})
 
@@ -277,38 +467,56 @@ def install_system_tools(hub):
         days = [d for d in DAYS if d in (payload.get("days") or [])]
         start = str(payload.get("start") or "").strip()
         end = str(payload.get("end") or "").strip()
+        raw_windows = payload.get("windows")
+        windows = []
+        if isinstance(raw_windows, list) and raw_windows:
+            for item in raw_windows:
+                if not isinstance(item, dict):
+                    continue
+                w_days = [d for d in DAYS if d in (item.get("days") or [])]
+                segments = _normalize_segments(item.get("segments") or [])
+                if w_days and segments:
+                    windows.append({"days": w_days, "segments": segments})
+        elif days and start and end:
+            windows = [{"days": days, "segments": [(start, end)]}]
+
         if enabled:
             if not wlan_id:
                 return jsonify({"ok": False, "error": "invalid_ssid",
                                 "message": "缺少 wlanId"}), 400
-            if not days:
+            if not windows:
                 return jsonify({"ok": False, "error": "invalid_days",
-                                "message": "开启定时开关时至少选择一个星期"}), 400
-            for t in (start, end):
-                if ":" not in t or len(t.split(":")) != 2:
-                    return jsonify({"ok": False, "error": "invalid_time",
-                                    "message": "时间格式应为 HH:MM"}), 400
+                                "message": "开启定时开关时至少需要一个星期 + 时间段"}), 400
+            for w in windows:
+                for s, e in w["segments"]:
+                    for t in (s, e):
+                        if ":" not in t or len(t.split(":")) != 2:
+                            return jsonify({"ok": False, "error": "invalid_time",
+                                            "message": "时间格式应为 HH:MM"}), 400
+
+        # 写路径也走 uci：devConfig.set wireless 要求先整包读，而该读接口在本固件
+        # 会排队到超时（实测 20s+）。定时只涉及 tmMode / tmngtName 两个 option，
+        # 直接 uci batch set + commit，不重启无线。
+        from router_uci_wireless import wireless_slots
+        from router_uci_wifi_write import set_timer_ref, WifiWriteError
+
         cli = _client()
+        _split_report = []
         try:
-            conf = cli.rpc("devConfig.get", "wireless")
-            if not isinstance(conf, dict) or not (conf.get("ssidList") or []):
-                return jsonify({"ok": False, "error": "not_supported",
-                                "message": "固件未返回无线配置"}), 502
-            idx = _ssid_index(conf, wlan_id)
-            if idx < 0:
+            slots = (wireless_slots() or {}).get("slots") or []
+            slot = next((x for x in slots
+                         if str(x.get("wlanId")) == wlan_id and x.get("inUse")), None)
+            if slot is None:
                 return jsonify({"ok": False, "error": "invalid_ssid",
-                                "message": "SSID 不存在"}), 404
-            ssid = conf["ssidList"][idx]
-            _backup_wireless(conf)
+                                "message": "该 wlanId 没有启用中的 SSID"}), 404
+            slot_name = str(slot.get("slot") or "")
+            group_name = str(slot.get("tmngtName") or "")
 
             if enabled:
-                # 复用 SSID 已引用的自定义时间组；否则建/用 app_timer_<wlanId>
-                tm_value = ssid.get("tmValue") if isinstance(ssid.get("tmValue"), dict) else {}
-                group_name = str(tm_value.get("tmngtName") or "")
                 if (not group_name or group_name in _SYSTEM_GROUP_NAMES
                         or group_name == "sys_reboot"):
                     group_name = "app_timer_%s" % wlan_id
-                window = {d: [[start, end]] for d in days}
+                window, splits = _build_time_map(windows)
                 existing = cli.rpc("acConfig.get", "tmngt") or {}
                 names = [x.get("tmngtName") for x in (existing.get("list") or [])]
                 entry = {"type": "auto", "tmngtName": group_name,
@@ -317,40 +525,57 @@ def install_system_tools(hub):
                     cli.rpc("acConfig.update", "tmngt", {"list": [entry]})
                 else:
                     cli.rpc("acConfig.add", "tmngt", {"list": [entry]})
-                ssid["tmMode"] = "def"
-                ssid["tmValue"] = {"tmngtName": group_name, "slot": ""}
+                set_timer_ref(slot_name, True, group_name)
+                _split_report = splits
             else:
-                ssid["tmMode"] = "all"
-                ssid["tmValue"] = {"tmngtName": "所有时段", "slot": ""}
+                set_timer_ref(slot_name, False, "所有时段")
+                group_name = "所有时段"
+                _split_report = []
 
-            write = {k: v for k, v in conf.items() if k not in ("configId", "configTime", "currentTime")}
-            cli.rpc("devConfig.set", "wireless", write)
-            after = cli.rpc("devConfig.get", "wireless")
-            if not isinstance(after, dict) or not (after.get("ssidList") or []):
-                _restore_wireless_backup(cli)
-                return jsonify({"ok": False, "error": "verify_failed",
-                                "message": "写入后无法回读，已自动恢复原配置"}), 502
-            after_ssid = after["ssidList"][idx] if idx < len(after["ssidList"]) else {}
-            after_mode = str(after_ssid.get("tmMode") or "")
-            after_value = after_ssid.get("tmValue") if isinstance(after_ssid.get("tmValue"), dict) else {}
+            # 回读：uci 校验引用 + tmngt 校验时段本体
+            after_slots = (wireless_slots() or {}).get("slots") or []
+            after = next((x for x in after_slots if x.get("slot") == slot_name), {})
             if enabled:
-                verified = after_mode == "def" and after_value.get("tmngtName") == ssid["tmValue"]["tmngtName"]
+                verified = (after.get("tmMode") == "def"
+                            and after.get("tmngtName") == group_name)
             else:
-                verified = after_mode == "all"
+                verified = after.get("tmMode") == "all"
             if not verified:
-                _restore_wireless_backup(cli)
                 return jsonify({"ok": False, "error": "verify_failed",
-                                "message": "写入后回读不一致，已自动恢复原配置"}), 502
+                                "message": "回读不一致（%s / %s）"
+                                % (after.get("tmMode"), after.get("tmngtName"))}), 502
+            verified_windows = []
+            if enabled:
+                groups_after = cli.rpc("acConfig.get", "tmngt") or {}
+                saved = next((x for x in (groups_after.get("list") or [])
+                              if isinstance(x, dict)
+                              and x.get("tmngtName") == group_name), None)
+                verified_windows = _group_windows((saved or {}).get("time") or {})
+                if not verified_windows:
+                    return jsonify({"ok": False, "error": "verify_failed",
+                                    "message": "时间组回读为空"}), 502
+        except WifiWriteError as exc:
+            return jsonify({"ok": False, "error": "uci_write_failed",
+                            "message": str(exc)}), 502
         except Exception as exc:
-            _restore_wireless_backup(cli)
             return _router_error(exc)
+
+        _log_event("wifi_timer", {
+            "wlanId": wlan_id,
+            "ssidName": str(slot.get("ssid") or ""),
+            "enabled": enabled,
+            "windows": verified_windows if enabled else [],
+        })
         return jsonify({"ok": True, "data": {
             "wlanId": wlan_id,
             "enabled": enabled,
-            "groupName": ssid.get("tmValue", {}).get("tmngtName") if enabled else "所有时段",
+            "groupName": group_name,
             "days": days,
             "start": start,
             "end": end,
+            "windows": verified_windows,
+            "crossMidnightSplit": _split_report,
+            "writePath": "uci",
         }})
 
     print("[system-tools] reboot / led / schedule-reboot / wifi-timer routes installed")

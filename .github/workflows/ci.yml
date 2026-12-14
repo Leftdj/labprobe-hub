@@ -34,7 +34,7 @@ jobs:
         run: pip install --disable-pip-version-check -r requirements.txt pytest
 
       - name: Compile Hub sources
-        run: python -m compileall -q hub.py hub_entry.py router router_core assistant
+        run: python -m compileall -q hub.py hub_entry.py router router_core assistant system_tools_routes.py router_uci_wifi_write.py router_uci_wireless.py
 
       - name: Preflight module resolution
         run: python scripts/docker_preflight.py .

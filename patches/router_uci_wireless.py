@@ -1,11 +1,11 @@
 """读取路由器 OpenWrt 的 uci 无线配置，拿到全部 SSID 槽位与真实密码。
 
 为什么需要这个：
-  固件 RPC（devConfig.get wireless）返回的 password 字段是过期值，
-  而 /var/run/hostapd/*.conf 里同样是旧值；
-  真正生效的密码在 uci 配置 /tmp/etc/config/wireless 的 option key。
-  固件 RPC 也没有把全部 wifi-iface 槽位（ra0-ra7 / rai0-rai7）返回，
-  只给已启用的少数几条。
+  固件 RPC（devConfig.get wireless）返回的 password 字段是过期值
+  （实测为过期值），而 /var/run/hostapd/*.conf 里同样是旧值；
+  真正生效的密码在 uci 配置 /tmp/etc/config/wireless 的 option key
+  （与官方 App 一致）。固件 RPC 也没有把全部
+  wifi-iface 槽位（ra0-ra7 / rai0-rai7）返回，只给已启用的少数几条。
 
 只读：不写路由器任何文件。
 """
@@ -15,18 +15,29 @@ import re
 
 import paramiko
 
-# 路由器 SSH 通道：由部署环境提供，代码中不留地址与密码。
-# 未配置时本模块直接报错，不猜测、不残留默认值。
 ROUTER_SSH_HOST = os.environ.get("ROUTER_SSH_HOST", "")
-ROUTER_SSH_PORT = int(os.environ.get("ROUTER_SSH_PORT", "54133") or "54133")
-ROUTER_SSH_USER = os.environ.get("ROUTER_SSH_USER", "root")
+ROUTER_SSH_PORT = int(os.environ.get("ROUTER_SSH_PORT") or 22)
+ROUTER_SSH_USER = os.environ.get("ROUTER_SSH_USER", "")
 ROUTER_SSH_PASSWORD = os.environ.get("ROUTER_SSH_PASSWORD", "")
 UCI_WIRELESS_PATH = "/tmp/etc/config/wireless"
 
 
+class WirelessConfigError(RuntimeError):
+    """Hub 未配置路由器 SSH 凭据。"""
+
+
+def ssh_credentials():
+    """统一读取路由器 SSH 凭据；未配置时明确报错，不猜测默认值。"""
+    if not (ROUTER_SSH_HOST and ROUTER_SSH_USER and ROUTER_SSH_PASSWORD):
+        raise WirelessConfigError(
+            "该 Hub 未配置路由器 SSH（ROUTER_SSH_HOST/USER/PASSWORD），无法读取 uci 无线配置")
+    return ROUTER_SSH_HOST, ROUTER_SSH_PORT, ROUTER_SSH_USER, ROUTER_SSH_PASSWORD
+
+
 def read_remote_file(path, timeout=15):
-    transport = paramiko.Transport((ROUTER_SSH_HOST, ROUTER_SSH_PORT))
-    transport.connect(username=ROUTER_SSH_USER, password=ROUTER_SSH_PASSWORD)
+    host, port, user, password = ssh_credentials()
+    transport = paramiko.Transport((host, port))
+    transport.connect(username=user, password=password)
     try:
         channel = transport.open_session()
         channel.settimeout(timeout)
@@ -100,6 +111,14 @@ def wireless_slots():
             "isolate": options.get("isolate", "0") == "1",
             "visitor": options.get("NoForwardingVISITOR", "0") == "1",
             "encryption": options.get("encryption", ""),
+            # 定时开关的真实落点：uci 里就是这两个 option，与 RPC 的
+            # ssidList[].tmMode / tmValue.tmngtName 一一对应（实测 ra0）。
+            # 双频合一：uci option bandsel（'1' 合一 / '0' 分开）。
+            "bandsel": options.get("bandsel", ""),
+            "tmMode": options.get("tmMode", ""),
+            "tmngtName": options.get("tmngtName", ""),
+            # 频宽与工作模式：wifi-device 上的 htmode（如 EHT40 / EHT160）。
+            "htmode": radios.get(options.get("device", ""), {}).get("htmode", ""),
             "wlanId": options.get("wlan_id", ""),
             "network": options.get("network", ""),
             "mode": options.get("mode", ""),
