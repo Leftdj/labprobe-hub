@@ -345,6 +345,11 @@ def _be72():
     return module
 
 
+# acConfig.set 需剥离的固件元数据与运行态字段（BE68 实测：带上这些会被拒绝或产生无谓变更）。
+AC_META = {"configId", "configTime", "currentTime", "subConfigId", "version",
+           "healthy", "groupId", "networkId"}
+
+
 def _read_config() -> Dict[str, Any]:
     global _FAMILY
     _gate(True)
@@ -353,7 +358,7 @@ def _read_config() -> Dict[str, Any]:
             if _family() == "be72":
                 cfg = _be72()._read()
             else:
-                cfg = _client().rpc("devConfig.get", "wireless")
+                cfg = _client().rpc("acConfig.get", "wireless")
         except Exception:
             # 主路由器名不含机型标记时，按名字判定的机型族可能不准：
             # 换一个 RPC 入口再试一次，成功才把判定结果固化。读配置是幂等只读操作，
@@ -362,7 +367,7 @@ def _read_config() -> Dict[str, Any]:
             if switched == "be72":
                 cfg = _be72()._read()
             else:
-                cfg = _client().rpc("devConfig.get", "wireless")
+                cfg = _client().rpc("acConfig.get", "wireless")
             _FAMILY = switched
             try:
                 if _LOG is not None:
@@ -384,7 +389,8 @@ def _write_config(config: Dict[str, Any]) -> None:
             payload = {k: v for k, v in config.items() if k not in module.META}
             module._rpc().rpc("acConfig.set", "wireless", payload)
         else:
-            _client().rpc("devConfig.set", "wireless", config)
+            payload = {k: v for k, v in config.items() if k not in AC_META}
+            _client().rpc("acConfig.set", "wireless", payload)
     finally:
         _gate(False)
 
@@ -645,7 +651,7 @@ def _view(config: Dict[str, Any], rate_limit: Optional[Dict[str, Any]] = None) -
         },
         "router": _family(),
         "readAt": _now_iso(),
-        "source": "devConfig.get wireless" if _family() == "be68" else "acConfig.get wireless",
+        "source": "acConfig.get wireless",
     }
 
 
@@ -805,6 +811,10 @@ def _validate_ssid(row: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[Dict[str
 
 
 def _apply(config: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
+    # 开启 MLO 必须双频合一（2.4G/5G 共用同一 SSID），否则固件不会真正启用 MLO。
+    if payload.get("mlo") and "bandSelect" not in payload:
+        payload = dict(payload)
+        payload["bandSelect"] = True
     ssid = _primary_ssid(config)
     if not ssid:
         raise WifiPageError("固件未返回可编辑的 SSID", 502)
