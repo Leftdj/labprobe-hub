@@ -487,14 +487,18 @@ def main():
                 text = text.replace(ANCHOR, _block + '\n\n' + ANCHOR, 1)
                 HUB.write_text(text, encoding='utf-8')
                 print('PATCHED station-control routes')
-        # 云端隧道接口自己持有 MACC 会话锁，不能再套 Hub 的全局数据锁：
-        # records/stop 最长要等云端 25 秒，期间其他请求会撞 503「数据操作繁忙」，
-        # 表现为第一次关闭失败、第二次才成功。网络详情要直连路由器 SSH/RPC，
-        # 单次可能超过数据锁等待，同样需要放行。
+        # 数据锁放行清单：这里列出的都是补丁注入的重接口，单次耗时可能超过
+        # Hub 全局数据锁的等待时间，套锁会让它们在并发时撞 503「数据操作繁忙」。
+        #   /api/router/tunnel          → 本补丁，云端隧道要等 MACC 回应（最长 25s）
+        #   /api/router/channel-scan    → 本补丁，信道扫描是后台线程 + 立即返回
+        #   /api/router/network/details → router_network_details.py，要直连路由器 SSH/RPC
+        #   /api/router/system          → system_tools_routes.py，重启/定时任务要等路由器
+        #   /api/router/wireless/uci    → apply.py，uci 无线读写要落盘 + 回读
         # 按元组首行插入而不是替换末项：hub.py 的后缀列表会随其它补丁增长，
         # 绑定具体末项会在列表变动后静默失效。
         _prefixes = ('"/api/router/tunnel"', '"/api/router/channel-scan"',
-                     '"/api/router/network/details"')
+                     '"/api/router/network/details"', '"/api/router/system"',
+                     '"/api/router/wireless/uci"')
         _missing = [item for item in _prefixes if item not in text]
         _tuple_anchor = 'DATA_LOCK_BYPASS_PREFIXES = (\n'
         if _missing and _tuple_anchor in text:

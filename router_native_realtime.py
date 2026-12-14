@@ -19,9 +19,29 @@ from typing import Any, Dict, List
 
 from flask import Response, jsonify, request
 
-_INTERVAL = 0.5
+# 固件自身只按 1Hz 刷新（devSta.get up_rate / flow 实测 0.96~1.0s 跳一次），
+# 0.5s 轮询有一半请求拿到的是同一帧，却把单线程的配置通道挤到超时
+# （实测：devLed 0.0s、overview 冷启动 25s、devConfig.get wireless >20s 不回）。
+# 因此按固件节奏降到 1.0s，并让配置操作可以临时让路。
+_INTERVAL = 1.0
+CONFIG_GATE = threading.Event()
 _STATE: Dict[str, Any] = {"frame": {}, "devices": [], "ports": {}, "at": 0.0, "sequence": 0}
 _PREV: Dict[str, tuple] = {}
+# 终端列表缓存（重接口，15s 一次即可）
+_USERS_TTL = 15.0
+_USERS_CACHE: Dict[str, Any] = {"at": 0.0, "rows": {}}
+# 最后一次真实的射频温度（固件偶尔只在 eWeb fast 流里给）
+_TEMP_CACHE: Dict[str, float] = {"2g": 0.0, "5g": 0.0}
+# 固件在部分机型上用 temp_2g / temp_5g 上报射频温度；BE68 不报（只有整机 temp）。
+_TEMP_2G_KEYS = ("temp_2g", "temperature2gC", "temperature_2g", "temp2g")
+_TEMP_5G_KEYS = ("temp_5g", "temperature5gC", "temperature_5g", "temp5g")
+
+
+def _first_num(src: Dict[str, Any], keys) -> float:
+    for key in keys:
+        if key in src and str(src.get(key)).strip() != "":
+            return _num(src.get(key))
+    return 0.0
 _LOCK = threading.RLock()
 _INSTALLED = False
 _LOG = None
@@ -70,42 +90,167 @@ def _base_rate_map() -> Dict[str, tuple]:
     return result
 
 
-_WARN_AT: Dict[str, float] = {}
-_WARN_INTERVAL = 60.0
-
-
-def _warn(key: str, message: str, *args: Any) -> None:
-    """同类告警 60 秒最多打一次。
-
-    采集是 2 帧/秒。路由器不可达或未配置时若不限流，每秒 6 条 WARNING 会把
-    日志冲掉，真正的问题反而看不见。
-    """
-    if _LOG is None:
-        return
-    now = time.time()
-    if now - _WARN_AT.get(key, 0.0) < _WARN_INTERVAL:
-        return
-    _WARN_AT[key] = now
-    _LOG.warning(message, *args)
-
-
 def _rpc(client: Any, module: str, data: Dict[str, Any] | None = None) -> Dict[str, Any]:
     try:
         result = client.rpc("devSta.get", module, data) if data is not None else client.rpc("devSta.get", module)
-        _WARN_AT.pop("rpc:" + module, None)
         return result if isinstance(result, dict) else {}
     except Exception as exc:  # noqa: BLE001 - 单帧失败不能停掉采集线程
-        _warn("rpc:" + module, "native realtime rpc %s failed: %s", module, exc)
+        if _LOG is not None:
+            _LOG.warning("native realtime rpc %s failed: %s", module, exc)
         return {}
 
 
-def _poll_once(client: Any) -> bool:
+def _engine_router_fields() -> Dict[str, Any]:
+    """取 Hub 实时引擎里由路由器 eWeb /ws fast 流合并出的最新字段。
+
+    2.4G/5G 射频温度只出现在这条官方遥测流里（devSta.get 各模块都没有），
+    我们的 native 轮询帧如果直接整帧覆盖，App 就再也拿不到这两个值。
+    """
+    publisher = getattr(_HUB, "HUB_REALTIME_WEBSOCKET", None)
+    service = getattr(publisher, "realtime_service", None)
+    snapshot = getattr(service, "router_payload", None)
+    if not callable(snapshot):
+        return {}
+    try:
+        data = snapshot() or {}
+    except Exception:
+        return {}
+    if isinstance(data.get("data"), dict):
+        return data["data"]
+    return data if isinstance(data, dict) else {}
+
+
+def _radio_temp(band: str, overview: Dict[str, Any]) -> float:
+    """射频温度：先用本轮 overview，再用引擎里的 eWeb 值，最后沿用最后一次真值。
+
+    没有真值就返回 0 —— App 会显示「未上报」，绝不编数。
+    """
+    keys = _TEMP_2G_KEYS if band == "2g" else _TEMP_5G_KEYS
+    value = _first_num(overview, keys)
+    if value <= 0.0:
+        value = _first_num(_engine_router_fields(), keys)
+    if value > 0.0:
+        _TEMP_CACHE[band] = value
+        return value
+    return float(_TEMP_CACHE.get(band) or 0.0)
+
+
+# ---------------------------------------------------------------------------
+# 2.4G / 5G 射频温度：只存在于路由器 eWeb WebSocket 的 wan_fast 消息里。
+# HTTP 侧只有 ws_sysinfo 的 fast/static（无 temp_2g / temp_5g），
+# devSta.get 的各模块也都没有 → 必须自己订阅 WS 才能拿到这两个真值。
+# ---------------------------------------------------------------------------
+
+def _ws_radio_temps_from(message: Any) -> tuple[float, float]:
+    """从一条 eWeb WS 消息里提取 2.4G / 5G 射频温度。"""
+    t2 = t5 = 0.0
+    if not isinstance(message, dict):
+        return t2, t5
+
+    def scan(node: Any) -> None:
+        nonlocal t2, t5
+        if isinstance(node, dict):
+            for key, value in node.items():
+                name = str(key).lower()
+                if name in ("temp_2g", "temperature2gc", "temp2g") and not t2:
+                    t2 = _num(value)
+                elif name in ("temp_5g", "temperature5gc", "temp5g") and not t5:
+                    t5 = _num(value)
+                elif isinstance(value, (dict, list)):
+                    scan(value)
+        elif isinstance(node, list):
+            for item in node[:8]:
+                if isinstance(item, (dict, list)):
+                    scan(item)
+
+    scan(message)
+    return t2, t5
+
+
+def _ws_session_id() -> tuple[str, str]:
+    """取 eWeb 会话：复用路由器 RPC 客户端已登录的 sid，返回 (host, sid)。"""
+    try:
+        from system_tools_routes import _client  # 同容器内的 Hub 补丁模块
+        client = _client()
+        sid = str(getattr(getattr(client, "session", None), "sid", "") or "").strip()
+        host = str((getattr(client, "config", None) or {}).get("address") or "").strip()
+        host = host.split("//")[-1].split("/")[0]
+        if sid and host:
+            return host, sid
+    except Exception as exc:  # noqa: BLE001
+        if _LOG is not None:
+            _LOG.warning("radio temp ws: session unavailable (%s)", exc)
+    return "", ""
+
+
+def _radio_temp_ws_loop() -> None:
+    """订阅 eWeb WebSocket，只为拿 2.4G / 5G 射频温度。"""
+    backoff = 5.0
+    while True:
+        try:
+            import websocket  # websocket-client
+        except Exception:
+            return
+        host, sid = _ws_session_id()
+        if not host or not sid:
+            time.sleep(backoff)
+            backoff = min(backoff * 1.5, 60.0)
+            continue
+        url = "ws://%s/ws?auth=%s" % (host, sid)
+        try:
+            conn = websocket.create_connection(url, timeout=15,
+                                              header=["Origin: http://%s" % host])
+        except Exception as exc:  # noqa: BLE001
+            if _LOG is not None:
+                _LOG.warning("radio temp ws connect failed: %s", exc)
+            time.sleep(backoff)
+            backoff = min(backoff * 1.5, 60.0)
+            continue
+        backoff = 5.0
+        if _LOG is not None:
+            _LOG.info("radio temp ws connected host=%s", host)
+        try:
+            while True:
+                raw = conn.recv()
+                if not raw:
+                    break
+                try:
+                    message = json.loads(raw)
+                except Exception:
+                    continue
+                t2, t5 = _ws_radio_temps_from(message)
+                if t2 or t5:
+                    with _LOCK:
+                        if t2:
+                            _TEMP_CACHE["2g"] = t2
+                        if t5:
+                            _TEMP_CACHE["5g"] = t5
+        except Exception as exc:  # noqa: BLE001
+            if _LOG is not None:
+                _LOG.warning("radio temp ws loop ended: %s", exc)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        time.sleep(backoff)
+        backoff = min(backoff * 1.5, 60.0)
+
+
+def _poll_once(client: Any) -> None:
+    global _USERS_CACHE
     overview = _rpc(client, "overview")
     flow = _rpc(client, "flow", {"func": "interface_info"})
-    users = _rpc(client, "user_list", {"devType": "all", "dataType": "timely"})
-    if not overview and not flow:
-        # 路由器未配置或不可达：本帧没有可用数据，交给调用方退避。
-        return False
+    # user_list 是重接口（实测单次 15~20s），把它拖进 1s 轮询会让整轮超时，
+    # 帧年龄一路涨到 20s，App 判定过期后一直显示「等待首帧」。
+    # 终端速率本来也不用它（计数器是快照、不随采样推进），因此降频到 15s 复用缓存。
+    if time.time() - _USERS_CACHE.get("at", 0.0) >= _USERS_TTL:
+        try:
+            fresh = _rpc(client, "user_list", {"devType": "all", "dataType": "timely"})
+            _USERS_CACHE = {"at": time.time(), "rows": fresh}
+        except Exception:
+            pass
+    users = _USERS_CACHE.get("rows") or {}
 
     now_ms = int(time.time() * 1000)
     up_bps = _int(overview.get("up_rate"))
@@ -141,13 +286,19 @@ def _poll_once(client: Any) -> bool:
         "stale": False,
         "sequence": sequence,
         "source": "router_rpc_500ms",
-        "uploadBps": up_bps * 8,
-        "downloadBps": down_bps * 8,
-        "uploadBytesPerSecond": up_bps,
-        "downloadBytesPerSecond": down_bps,
+        # 固件 overview 的 up_rate/down_rate 是 bit/s（实测：与同一秒
+        # /sys/class/net/eth2/statistics/tx_bytes 的字节差比值 ≈ 7.8~8.0）。
+        # 之前这里又乘 8，App 直接按 bit/s 显示 → 上行被放大 8 倍（曾显示 502 Mbps）。
+        "uploadBps": up_bps,
+        "downloadBps": down_bps,
+        # dashboard 的 telemetry.wan 口径是字节/秒，这里给出真实字节/秒。
+        "uploadBytesPerSecond": up_bps // 8,
+        "downloadBytesPerSecond": down_bps // 8,
         "cpuPercent": _num(overview.get("cpuutil")),
         "memoryPercent": _num(overview.get("memutil")),
         "temperatureC": _num(overview.get("temp")),
+        "temperature2gC": _radio_temp("2g", overview),
+        "temperature5gC": _radio_temp("5g", overview),
         "storagePercent": _num(overview.get("diskutil")),
         "uptimeSeconds": _int(overview.get("runtime")),
         "onlineDeviceCount": _int(overview.get("online_users")),
@@ -237,26 +388,22 @@ def _poll_once(client: Any) -> bool:
             publisher.publish_router_realtime(frame)
             publisher.publish_devices_realtime(device_payload)
         except Exception as exc:  # noqa: BLE001
-            _warn("publish", "native realtime publish failed: %s", exc)
-    return True
+            if _LOG is not None:
+                _LOG.warning("native realtime publish failed: %s", exc)
 
 
 def _loop() -> None:
     client = getattr(_HUB, "ROUTER_RPC_CLIENT", None)
     if client is None:
         return
-    failures = 0
     while True:
+        if CONFIG_GATE.is_set():
+            # 配置读写正在进行：让出路由器仅有的那条 Web 处理通道。
+            time.sleep(0.15)
+            continue
         started = time.time()
-        ok = _poll_once(client)
-        if ok:
-            failures = 0
-            wait = _INTERVAL
-        else:
-            # 连续失败时退避到最多 5 秒一次，避免空转刷屏；恢复后立刻回到 500ms。
-            failures = min(failures + 1, 4)
-            wait = min(5.0, _INTERVAL * (2 ** failures))
-        time.sleep(max(0.02, wait - (time.time() - started)))
+        _poll_once(client)
+        time.sleep(max(0.02, _INTERVAL - (time.time() - started)))
 
 
 def _auth() -> bool:
@@ -387,12 +534,19 @@ def _late_init() -> None:
     ):
         if not _replace_view(app, path, view) and _LOG is not None:
             _LOG.warning("native realtime override missed route %s", path)
-    # 数据锁不应拦截高频只读接口
+    # 数据锁不应拦截高频只读接口。
+    # hub.py 里 DATA_LOCK_BYPASS_PREFIXES 是 tuple，不能原地 append，
+    # 必须整体替换成新元组（早期版本按 list 判断，导致这段一直没生效）。
     bypass = getattr(_HUB, "DATA_LOCK_BYPASS_PREFIXES", None)
-    if isinstance(bypass, list):
-        for prefix in ("/api/router/realtime", "/api/devices/realtime", "/api/router/port-flow"):
-            if prefix not in bypass:
-                bypass.append(prefix)
+    if isinstance(bypass, (list, tuple)):
+        _extra = [prefix for prefix in (
+            "/api/router/realtime", "/api/devices/realtime", "/api/router/port-flow")
+            if prefix not in bypass]
+        if _extra:
+            try:
+                _HUB.DATA_LOCK_BYPASS_PREFIXES = tuple(bypass) + tuple(_extra)
+            except Exception:
+                pass
     _loop()
 
 
@@ -404,5 +558,6 @@ def install_router_native_realtime(hub: Any) -> None:
     _HUB = hub
     _LOG = getattr(hub, "LOGGER", None)
     threading.Thread(target=_late_init, name="router-native-realtime", daemon=True).start()
+    threading.Thread(target=_radio_temp_ws_loop, name="router-radio-temp-ws", daemon=True).start()
     if _LOG is not None:
-        _LOG.info("router native realtime 500ms poller installed")
+        _LOG.info("router native realtime 1s poller installed")
