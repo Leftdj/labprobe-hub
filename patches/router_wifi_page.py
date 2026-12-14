@@ -555,12 +555,12 @@ def _view(config: Dict[str, Any], rate_limit: Optional[Dict[str, Any]] = None) -
     radios = _radio_rows(config)
     enc = _enc_key(ssid.get("encryptionMode"))
     mlo_field = "mld" in ssid
-    mlo_allowed = enc not in ("none", "wpa-psk")
+    # 固件对 MLO(mld) 没有加密方式前置限制（实测不加密 / WPA-PSK 也能开启）。
+    # 只要固件返回了 mld 字段就允许操作，是否生效以固件回读为准，不在本地拦。
+    mlo_allowed = True
     mlo_reason = ""
     if not mlo_field:
         mlo_reason = "固件无线配置未提供 MLO 字段"
-    elif not mlo_allowed:
-        mlo_reason = "固件不允许 %s 加密下开启 MLO" % ENCRYPTION_LABELS.get(enc, enc)
 
     game_rows = _game_rows(config)
     game_slots = []
@@ -778,8 +778,7 @@ def _validate_ssid(row: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[Dict[str
                 raise WifiPageError(reason, 400)
     if "mlo" in patch:
         mlo = bool(patch.get("mlo"))
-        if mlo and encryption in ("none", "wpa-psk"):
-            raise WifiPageError("固件不允许 %s 加密下开启 MLO" % ENCRYPTION_LABELS[encryption], 400)
+        # 不在本地拦截任何加密组合：固件支持就写入，不支持由固件回读校验/报错。
 
     if "name" in patch:
         row["ssidName"] = name
