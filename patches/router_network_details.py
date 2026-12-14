@@ -514,8 +514,10 @@ def _interface_state() -> Dict[str, Dict[str, Any]]:
 def _if_names() -> List[str]:
     """固件实际存在的 WAN 接口名（networkConnect 的 ifname 列表）。
 
-    单 WAN 机型（BE72-PRO 实测）只返回 ["wan"]，此时 wan1 的流量必须为 null，
-    否则页面会出现一条没有物理接口、却带着数字的「WAN1 实时流量」。
+    按固件实际启用的 WAN 口返回；例如 BE72 是双 WAN 机型，但只接了一条宽带时
+    固件 wanNum=1、networkConnect 只返回 ["wan"]，此时 wan1 的流量必须为 null，
+    否则页面会出现一条没有物理接口、却带着数字的「WAN1 实时流量」。接入第二条
+    线后固件会返回 wan1，本函数自动适配，无需改代码。
     """
     now = time.time()
     with _LOCK:
