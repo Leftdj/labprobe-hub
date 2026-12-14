@@ -157,6 +157,7 @@ class RouterDeviceLiveSync:
         return {
             "ok": True,
             "fullSnapshot": True,
+            "rateUnit": "Bps",
             "accepted": True,
             "confirmedEmpty": bool(confirmed_empty),
             "source": "hub_router_user_list_timely",

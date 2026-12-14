@@ -383,9 +383,17 @@ def install_speedtest_service(hub: Any, logger: Optional[Callable[..., Any]] = N
 
     @bp.get("/servers")
     def get_servers():
+        # 节点列表基本不变；路由器 get_servers 单次约 3s，公网长耗时请求容易被
+        # 中断，App 会退化成「暂无可用节点」且无法再启动测速。缓存 10 分钟。
+        now = time.time()
+        cached = get_servers.__dict__.get("cache")
+        if cached and now - cached[0] < 600:
+            return jsonify({"ok": True, "data": cached[1]})
         driver = _resolve_driver(hub)
         payload = _call(driver, {"type": "get_servers"}, READ_TIMEOUT)
         data = normalize_servers(payload)
+        if data.get("servers"):
+            get_servers.__dict__["cache"] = (now, data)
         return jsonify({"ok": True, "data": data})
 
     @bp.get("/state")
@@ -407,6 +415,34 @@ def install_speedtest_service(hub: Any, logger: Optional[Callable[..., Any]] = N
         driver = _resolve_driver(hub)
         payload = _call(driver, {"type": "get_his_rst"}, READ_TIMEOUT)
         data = normalize_history(payload)
+        # 路由器固件只保留最近 5 条测速历史，Hub 在此累积到本地文件，
+        # App 才能看到更长的记录；按 epoch 去重，保留最近 60 条。
+        try:
+            import json as _hj, os as _ho
+            _hp = "/app/data/speedtest_history_cache.json"
+            _cached = []
+            if _ho.path.exists(_hp):
+                try:
+                    _cached = _hj.load(open(_hp, encoding="utf-8"))
+                except Exception:
+                    _cached = []
+            if not isinstance(_cached, list):
+                _cached = []
+            _by_key = {}
+            for _r in _cached:
+                if isinstance(_r, dict):
+                    _by_key[str(_r.get("epoch") or _r.get("timestamp") or "")] = _r
+            for _r in (data.get("records") or []):
+                _by_key[str(_r.get("epoch") or _r.get("timestamp") or "")] = _r
+            _merged = sorted(_by_key.values(), key=lambda x: x.get("epoch") or 0, reverse=True)[:60]
+            try:
+                _hj.dump(_merged, open(_hp, "w", encoding="utf-8"))
+            except Exception:
+                pass
+            data["records"] = _merged
+            data["total"] = len(_merged)
+        except Exception:
+            pass
         return jsonify({"ok": True, "data": data})
 
     @bp.post("/start")

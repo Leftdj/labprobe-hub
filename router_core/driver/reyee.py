@@ -282,8 +282,9 @@ class ReyeeEWebDriver(RouterDriver):
                             "mac": str(item.get("mac") or "").lower(),
                             "ipv4": item.get("userIp") or "",
                             "online": True,
-                            "realtimeUpBytes": int(item.get("flowUp") or 0),
-                            "realtimeDownBytes": int(item.get("flowDown") or 0),
+                            # flowUp/flowDown 是 bit/s，换算成 byte/s
+                            "realtimeUpBytes": int(item.get("flowUp") or 0) // 8,
+                            "realtimeDownBytes": int(item.get("flowDown") or 0) // 8,
                             "connectionCount": int(item.get("flow_cnt") or 0),
                         })
                     return result
@@ -710,8 +711,16 @@ class ReyeeEWebDriver(RouterDriver):
             if self._legacy_client and hasattr(self._legacy_client, "ipv6_status"):
                 return self._legacy_client.ipv6_status()
             if self._rpc_client:
-                from router.ipv6.mapper import map_status
-                return map_status(self.rpc("devSta.get", "ipinfo6")).to_dict()
+                from router.ipv6.mapper import fill_missing_interfaces, map_status
+                status = map_status(self.rpc("devSta.get", "ipinfo6"))
+                # 固件对没有 IPv6 的口完全不返回键（实测只给 wan1_v6）；用端口
+                # 列表补上缺失的 WAN 口，App 才能对每个口显示「未获取」。
+                try:
+                    ports = self.rpc("devSta.get", "port_status")
+                    status = fill_missing_interfaces(status, ports)
+                except Exception:
+                    pass
+                return status.to_dict()
             raise NotImplementedError("ipv6_status not available")
         except Exception as exc:
             raise from_legacy_error(exc) from exc

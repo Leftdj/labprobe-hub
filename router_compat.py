@@ -240,6 +240,7 @@ class RouterRpcCompatibilitySync:
                 "realtimeUpload": _integer(item.get("realtimeUpBytes", item.get("flowUp"))),
                 "realtimeDownload": _integer(item.get("realtimeDownBytes", item.get("flowDown"))),
                 "connectionCount": _integer(item.get("connectionCount", item.get("flow_cnt"))),
+                "rateUnit": "Bps",
             }
 
         archive = self.hub.load_device_archive()

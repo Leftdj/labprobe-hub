@@ -615,8 +615,9 @@ class RuijieRouterClient:
                     "mac": str(item.get("mac") or "").lower(),
                     "ipv4": item.get("userIp") or "",
                     "online": True,
-                    "realtimeUpBytes": int(item.get("flowUp") or 0),
-                    "realtimeDownBytes": int(item.get("flowDown") or 0),
+                    # flowUp/flowDown 是 bit/s，这里换算成 byte/s 供客户端直接使用
+                    "realtimeUpBytes": int(item.get("flowUp") or 0) // 8,
+                    "realtimeDownBytes": int(item.get("flowDown") or 0) // 8,
                     "connectionCount": int(item.get("flow_cnt") or 0),
                 })
             return {"items": normalized, "total": int(raw.get("total") or len(normalized)), "updatedAt": int(time.time())}

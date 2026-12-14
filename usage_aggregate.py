@@ -1769,7 +1769,17 @@ def _qualifying_usage(
     """
     device_map = _evidence_map(device_minutes)
     unique_device = set(device_map)
-    night_device = {m for m in unique_device if _beijing_hour(m) < LATE_NIGHT_END_HOUR}
+    # 夜间分钟默认排除（防手机待机心跳虚高）；但若该分钟有充分流量证据
+    # （传输窗口 >= NIGHT_INSTANT_MIN_WINDOWS 且上行 >= NIGHT_MIN_UP_BYTES），
+    # 说明设备确实在持续传输（如 7x24 P2P/CDN 盒子），应当计入上网时长。
+    night_device = {
+        m for m in unique_device
+        if _beijing_hour(m) < LATE_NIGHT_END_HOUR
+        and not (
+            (device_map.get(m) or (0, 0, 0, 0))[2] >= NIGHT_INSTANT_MIN_WINDOWS
+            and (device_map.get(m) or (0, 0, 0, 0))[0] >= NIGHT_MIN_UP_BYTES
+        )
+    }
     counted = {m for run in _kept_runs(unique_device - night_device,
                                        gap_minutes=DAY_MERGE_GAP_MINUTES,
                                        min_run_minutes=DAY_MIN_RUN_MINUTES)

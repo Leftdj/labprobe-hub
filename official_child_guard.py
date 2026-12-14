@@ -269,6 +269,10 @@ class OfficialGuardCoordinator:
         except OfficialGuardError as error:
             return {"ok": True, "router": router, "authorized": False,
                     "errorCode": error.code, "error": str(error)}
+        except Exception:
+            return {"ok": True, "router": router, "authorized": False,
+                    "errorCode": "official_auth_required",
+                    "error": "官方账号授权信息读取失败，请重新授权"}
 
     def start(self):
         with self.lock:
