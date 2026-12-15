@@ -436,7 +436,7 @@ def main():
                     'install_router_admin_tunnel(hub)\n', 1)
                 entry.write_text(etext, encoding='utf-8')
                 print('PATCHED router-admin tunnel route')
-        # 网络详情聚合 / Wi-Fi 设置页 / Wi-Fi 体检 / 系统工具：各模块独立维护，
+        # 网络详情聚合 / Wi-Fi 设置页 / Wi-Fi 体检：三个模块各自独立维护，
         # 每次启动从 /patches 同步到 /app 并接线，保证升级只需替换单个文件，
         # 不会因为镜像里留了旧副本而回退功能。
         _anchor_after = 'install_router_admin_tunnel(hub)\n'
@@ -444,7 +444,6 @@ def main():
             ('router_network_details.py', 'install_network_details'),
             ('router_wifi_page.py', 'install_wifi_page'),
             ('router_wifi_insight.py', 'install_wifi_insight'),
-            ('system_tools_routes.py', 'install_system_tools'),
         ):
             _src = pathlib.Path('/patches/' + _mod)
             if not _src.exists():
@@ -499,7 +498,8 @@ def main():
         # 绑定具体末项会在列表变动后静默失效。
         _prefixes = ('"/api/router/tunnel"', '"/api/router/channel-scan"',
                      '"/api/router/network/details"', '"/api/router/system"',
-                     '"/api/router/wireless/uci"')
+                     '"/api/router/wireless/uci"', '"/api/router/wifi/page"',
+                     '"/api/router/wireless/be72"')
         _missing = [item for item in _prefixes if item not in text]
         _tuple_anchor = 'DATA_LOCK_BYPASS_PREFIXES = (\n'
         if _missing and _tuple_anchor in text:
