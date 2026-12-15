@@ -121,9 +121,23 @@ def _backup(raw):
         pass
 
 
-def set_be72_ssid(wlan_id, ssid=None, key=None, hidden=None, enable=None):
+_ENCRYPTION_MODES = ("wpa_wpa2-psk", "wpa-psk", "wpa2-psk",
+                     "wpa2-psk_wpa3-sae", "wpa3-sae", "open", "none")
+
+
+def _norm_encryption(raw):
+    value = str(raw or "").strip().lower()
+    if value in ("", "open", "none"):
+        return "open"
+    return value
+
+
+def set_be72_ssid(wlan_id, ssid=None, key=None, hidden=None, enable=None,
+                  encryption_mode=None):
     """修改一个 SSID。参数为 None 表示不改动该字段。
 
+    encryption_mode 支持 wpa_wpa2-psk / wpa-psk / wpa2-psk /
+    wpa2-psk_wpa3-sae / wpa3-sae / none（固件内部不加密写作 open）。
     enable=True 时校验：加密网络必须有密码（已存或本次提供）。
     全部值都没变时直接返回 saved=False，不触发无线重载。
     """
@@ -134,8 +148,15 @@ def set_be72_ssid(wlan_id, ssid=None, key=None, hidden=None, enable=None):
     target = _target(wlan_id, current)
     stored_key = str(target.get("password") or "")
     stored_ssid = str(target.get("ssidName") or "").strip()
-    stored_enc = str(target.get("encryptionMode") or "")
-    open_network = "open" in stored_enc or "none" in stored_enc
+    stored_enc = _norm_encryption(target.get("encryptionMode"))
+
+    explicit_enc = None
+    if encryption_mode is not None:
+        explicit_enc = _norm_encryption(encryption_mode)
+        if explicit_enc not in _ENCRYPTION_MODES:
+            raise ValueError("不支持的加密方式：%s" % encryption_mode)
+    effective_enc = explicit_enc if explicit_enc is not None else stored_enc
+    open_network = effective_enc == "open"
 
     effective_ssid = ssid if ssid is not None else stored_ssid
     effective_key = key if key not in (None, "") else stored_key
@@ -149,9 +170,13 @@ def set_be72_ssid(wlan_id, ssid=None, key=None, hidden=None, enable=None):
     entry = _target(wlan_id, changed)
     if ssid is not None:
         entry["ssidName"] = ssid
-    if key not in (None, ""):
+    if explicit_enc is not None:
+        entry["encryptionMode"] = explicit_enc
+        if open_network:
+            entry["password"] = ""
+    if key not in (None, "") and not open_network:
         entry["password"] = key
-        if "wpa" not in str(entry.get("encryptionMode") or ""):
+        if explicit_enc is None and "wpa" not in str(entry.get("encryptionMode") or ""):
             entry["encryptionMode"] = "wpa_wpa2-psk"
     if hidden is not None:
         entry["ishidden"] = "true" if hidden else "false"
@@ -171,7 +196,6 @@ def set_be72_ssid(wlan_id, ssid=None, key=None, hidden=None, enable=None):
         body["ssidList"] = [s for s in rows if str(s.get("wlanId") or "") != wlan_id]
         return body
 
-    # 目标之外的任何字段都不许变；变了说明固件侧发生了别的改动，回滚。
     if others(verified) != others(current):
         _rpc().rpc("acConfig.set", "wireless", _strip(current))
         raise RuntimeError("BE72 配置回读发现其他字段变化，已回滚，请核对路由器")
@@ -184,7 +208,9 @@ def set_be72_ssid(wlan_id, ssid=None, key=None, hidden=None, enable=None):
         problems.append("hidden")
     if enable is not None and (str(after.get("enable") or "") == "true") != enable:
         problems.append("enable")
-    if key not in (None, "") and str(after.get("password") or "") != key:
+    if explicit_enc is not None and _norm_encryption(after.get("encryptionMode")) != explicit_enc:
+        problems.append("encryptionMode")
+    if key not in (None, "") and not open_network and str(after.get("password") or "") != key:
         problems.append("key")
     if problems:
         _rpc().rpc("acConfig.set", "wireless", _strip(current))

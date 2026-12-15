@@ -518,10 +518,12 @@ def _replace_view(app: Any, path: str, view) -> bool:
 def _late_init() -> None:
     app = getattr(_HUB, "app", None)
     deadline = time.time() + 45
+    # 只等必须覆盖的既有路由；port-flow 在部分机型（BE72）原本没有，
+    # 不能在它上面空等 45 秒（会让 realtime/dashboard 覆盖白白延迟）。
     while time.time() < deadline:
         routes_ready = all(
             any(rule.rule == path for rule in app.url_map.iter_rules())
-            for path in ("/api/router/realtime", "/api/devices/realtime", "/api/router/port-flow", "/api/router/dashboard")
+            for path in ("/api/router/realtime", "/api/devices/realtime", "/api/router/dashboard")
         )
         if routes_ready:
             break
@@ -532,7 +534,21 @@ def _late_init() -> None:
         ("/api/router/port-flow", _view_port_flow),
         ("/api/router/dashboard", _view_dashboard),
     ):
-        if not _replace_view(app, path, view) and _LOG is not None:
+        if _replace_view(app, path, view):
+            continue
+        # 缺少 port-flow 路由的固件（BE72）：直接补注册一条，App 的 500ms 实时流量
+        # 轮询才不会 404 后退回慢刷新数据源。
+        if path == "/api/router/port-flow":
+            try:
+                app.add_url_rule(path, endpoint="native_port_flow", view_func=view,
+                                 methods=["GET"])
+                if _LOG is not None:
+                    _LOG.info("native realtime registered missing route %s", path)
+                continue
+            except Exception as exc:  # noqa: BLE001
+                if _LOG is not None:
+                    _LOG.warning("native realtime add route %s failed: %r", path, exc)
+        if _LOG is not None:
             _LOG.warning("native realtime override missed route %s", path)
     # 数据锁不应拦截高频只读接口。
     # hub.py 里 DATA_LOCK_BYPASS_PREFIXES 是 tuple，不能原地 append，
